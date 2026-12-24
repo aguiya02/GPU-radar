@@ -1,0 +1,57 @@
+[project]
+name = "gpu-radar"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.10,<3",
+    "python-dotenv>=1.0",
+    "aiosqlite>=0.20",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "keyring>=25",
+    "winotify>=1.1; sys_platform == 'win32'",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.25",
+    "respx>=0.22",
+    "ruff>=0.11",
+    "pyright>=1.1.400",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.15"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = "src"
+namespace = true
+
+[tool.ruff]
+target-version = "py312"
+src = ["src", "tests"]
+include = ["src/**/*.py", "tests/**/*.py", "pyproject.toml"]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "ANN", "ASYNC", "RUF", "S"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["S101"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
+extraPaths = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-p no:cacheprovider"

@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPU Radar · 全网算力比价雷达</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261224e">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">GR</div>
+        <div>
+          <h1 class="brand-title">GPU Radar <span class="brand-sub">算力比价雷达</span></h1>
+          <p class="brand-desc">价格优先 · 三维可核验证据 · 按本次任务真实总花费排序</p>
+        </div>
+      </div>
+      <div class="status-controls">
+        <span id="mode-badge" class="pill pill-muted">模式加载中</span>
+        <span id="sse-badge" class="pill pill-warn">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="sse-text">连接实时流...</span>
+        </span>
+        <span id="last-updated" class="meta-time">尚未刷新</span>
+        <button id="refresh-btn" type="button" class="btn btn-primary">立即刷新</button>
+      </div>
+    </header>
+
+    <div id="toast-bar" class="toast-bar" aria-live="polite"></div>
+
+    <section class="panel health-panel" aria-label="平台健康灯">
+      <div class="panel-head">
+        <h2>平台健康灯</h2>
+        <span class="panel-hint">灰未配 · 绿有效 · 黄过期/退避 · 红暂停（失败绝不当零库存）</span>
+      </div>
+      <div id="health-grid" class="health-grid">
+        <div class="empty-inline">正在读取平台健康状态...</div>
+      </div>
+    </section>
+
+    <section class="panel controls-panel" aria-label="任务参数与筛选">
+      <div class="controls-row">
+        <div class="control-block duration-block">
+          <label class="control-label" for="runtime-input">预计运行时长（分钟）</label>
+          <div class="duration-group">
+            <div class="preset-chips" role="group" aria-label="快捷时长">
+              <button type="button" class="chip" data-minutes="60">1h</button>
+              <button type="button" class="chip active" data-minutes="120">2h</button>
+              <button type="button" class="chip" data-minutes="240">4h</button>
+              <button type="button" class="chip" data-minutes="480">8h</button>
+              <button type="button" class="chip" data-minutes="1440">24h</button>
+            </div>
+            <input id="runtime-input" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="120" class="input input-sm">
+          </div>
+        </div>
+
+        <div class="control-block">
+          <label class="control-label" for="gpu-filter">卡型（精确匹配）</label>
+          <input id="gpu-filter" type="text" list="gpu-model-list" placeholder="全部卡型，如 RTX 4090" class="input">
+          <datalist id="gpu-model-list"></datalist>
+        </div>
+
+        <div class="control-block control-sm">
+          <label class="control-label" for="count-filter">卡数</label>
+          <input id="count-filter" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" placeholder="任意" class="input">
+        </div>
+
+        <div class="control-block control-sm">
+          <label class="control-label" for="max-cost-filter">最高总价 (¥)</label>
+          <input id="max-cost-filter" type="text" inputmode="decimal" placeholder="不限" class="input">
+        </div>
+
+        <div class="control-block control-sm">
+          <label class="control-label" for="section-filter">显示区域</label>
+          <select id="section-filter" class="input">
+            <option value="all">全部区域</option>
+            <option value="live">仅实时有货</option>
+            <option value="reference">仅参考区</option>
+          </select>
+        </div>
+
+        <div class="control-actions">
+          <button id="apply-filter-btn" type="button" class="btn btn-secondary">应用筛选</button>
+          <button id="reset-filter-btn" type="button" class="btn btn-ghost">重置</button>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-card">
+          <span class="kpi-label">实时有货（可排）</span>
+          <strong id="kpi-live" class="kpi-value num">-</strong>
+        </div>
+        <div class="kpi-card kpi-good">
+          <span class="kpi-label">近 7 天好价</span>
+          <strong id="kpi-good-deals" class="kpi-value num">-</strong>
+        </div>
+        <div class="kpi-card kpi-accent">
+          <span class="kpi-label">当前最低任务总价</span>
+          <strong id="kpi-lowest" class="kpi-value num">-</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">估价不完整（未排名）</span>
+          <strong id="kpi-unranked" class="kpi-value num">-</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">参考区条目</span>
+          <strong id="kpi-reference" class="kpi-value num">-</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">启用愿望单</span>
+          <strong id="kpi-intents" class="kpi-value num">-</strong>
+        </div>
+      </div>
+    </section>
+
+    <main class="main-grid">
+      <div class="primary-col">
+        <section class="panel" aria-label="实时有货低价榜">
+          <div class="panel-head">
+            <h2>实时有货低价榜 <span id="live-count-badge" class="count-badge num">0</span></h2>
+            <span id="live-subtitle" class="panel-hint">按 120 分钟预计任务总花费升序 · 须满足 S2+/P2+ 且未过期</span>
+          </div>
+          <div class="table-wrap">
+            <table class="offer-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>平台 / 区域</th>
+                  <th>GPU 规格</th>
+                  <th class="align-right">计价与近 7 天好价</th>
+                  <th class="align-right">预计总价</th>
+                  <th>计费与附加</th>
+                  <th>三维证据</th>
+                  <th>趋势 / 核验</th>
+                </tr>
+              </thead>
+              <tbody id="live-tbody">
+                <tr><td colspan="8" class="empty-cell">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="unranked-section" class="panel hidden" aria-label="有货但估价不完整">
+          <div class="panel-head">
+            <h2>有货但估价不完整（不参与最低总价排名） <span id="unranked-count-badge" class="count-badge num">0</span></h2>
+            <span class="panel-hint">存在未知附加费或币种/规则缺失，严禁置零凑数</span>
+          </div>
+          <div class="table-wrap">
+            <table class="offer-table">
+              <thead>
+                <tr>
+                  <th>平台 / 区域</th>
+                  <th>GPU 规格</th>
+                  <th class="align-right">基础单价</th>
+                  <th>缺失费用项</th>
+                  <th>三维证据</th>
+                  <th>趋势 / 核验</th>
+                </tr>
+              </thead>
+              <tbody id="unranked-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <details id="ref-section" class="panel ref-details" aria-label="参考区">
+          <summary class="panel-head ref-summary">
+            <h2>参考区 <span id="ref-count-badge" class="count-badge num">0</span></h2>
+            <div class="panel-head-actions">
+              <span class="panel-hint">缺货、宣传起售价（P0）、区域级库存或过期快照一律隔离于此</span>
+              <span id="ref-toggle-btn" class="ref-chevron" aria-label="展开参考区" title="展开参考区"><svg class="ref-triangle" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><polygon points="3,2 10,6 3,10"></polygon></svg></span>
+            </div>
+          </summary>
+          <div id="ref-body-wrap" class="table-wrap">
+            <table class="offer-table compact">
+              <thead>
+                <tr>
+                  <th>平台 / 区域</th>
+                  <th>GPU 规格</th>
+                  <th class="align-right">参考单价</th>
+                  <th>三维证据</th>
+                  <th>拦截原因</th>
+                  <th>趋势 / 入口</th>
+                </tr>
+              </thead>
+              <tbody id="ref-tbody">
+                <tr><td colspan="6" class="empty-cell">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+
+      <aside class="side-col">
+        <section class="panel" aria-label="愿望单管理">
+          <div class="panel-head">
+            <h2>愿望单监控</h2>
+            <span id="notify-status-hint" class="panel-hint">正在检测通知通道...</span>
+          </div>
+
+          <form id="intent-form" class="intent-form">
+            <div class="form-row">
+              <div class="field">
+                <label for="intent-gpu">目标卡型 *</label>
+                <input id="intent-gpu" name="gpu_model_norm" type="text" maxlength="96" list="gpu-model-list" required placeholder="如 RTX 4090 或 A30" class="input">
+              </div>
+              <div class="field field-sm">
+                <label for="intent-count">卡数 *</label>
+                <input id="intent-count" name="gpu_count" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="1" required class="input">
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label for="intent-runtime">预计时长 (分) *</label>
+                <input id="intent-runtime" name="runtime_minutes" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="120" required class="input">
+              </div>
+              <div class="field">
+                <label for="intent-budget">总价预算上限 (¥)</label>
+                <input id="intent-budget" name="budget_cny" type="text" inputmode="decimal" placeholder="如 4.50（可空）" class="input">
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label for="intent-vram">最低显存 (GB)</label>
+                <input id="intent-vram" name="min_vram_gb" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" placeholder="可选，如 24" class="input">
+              </div>
+              <div class="field field-submit">
+                <button type="submit" class="btn btn-primary btn-full">添加愿望单</button>
+              </div>
+            </div>
+            <p id="intent-error" class="form-error hidden"></p>
+          </form>
+
+          <div id="intent-list" class="intent-list">
+            <div class="empty-inline">暂无愿望单</div>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="实时事件流">
+          <div class="panel-head">
+            <h2>实时事件流 (SSE)</h2>
+            <button id="clear-events-btn" type="button" class="btn btn-ghost btn-xs">清空显示</button>
+          </div>
+          <ul id="event-log" class="event-log">
+            <li class="event-item muted">等待订阅事件...</li>
+          </ul>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <div id="trend-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="trend-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="trend-title" class="modal-title">价格趋势</h2>
+          <p id="trend-subtitle" class="modal-sub num">加载中...</p>
+        </div>
+        <div class="modal-actions">
+          <div id="trend-windows" class="preset-chips" role="group" aria-label="趋势窗口">
+            <button type="button" class="chip" data-hours="24">24h</button>
+            <button type="button" class="chip" data-hours="72">3天</button>
+            <button type="button" class="chip active" data-hours="168">7天</button>
+            <button type="button" class="chip" data-hours="720">30天</button>
+          </div>
+          <button id="trend-close-btn" type="button" class="btn btn-secondary btn-xs">关闭</button>
+        </div>
+      </div>
+
+      <div id="trend-summary" class="trend-summary"></div>
+      <div id="trend-reasons" class="tag-row trend-reasons hidden"></div>
+
+      <div class="trend-chart-box">
+        <div class="trend-chart-head">
+          <div class="trend-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-line"></span>有效实价</span>
+            <span class="legend-item"><span class="legend-swatch swatch-mean"></span>时间加权均价</span>
+            <span class="legend-item"><span class="legend-swatch swatch-p20"></span>P20 好价线</span>
+            <span class="legend-item"><span class="legend-swatch swatch-unavail"></span>确认缺货</span>
+            <span class="legend-item"><span class="legend-swatch swatch-unpriced"></span>有货无实价</span>
+            <span class="legend-item"><span class="legend-swatch swatch-gap"></span>缺测留白</span>
+          </div>
+          <span id="trend-hover-readout" class="trend-hover num">悬停曲线查看时段详情</span>
+        </div>
+        <svg id="trend-svg" class="trend-svg" viewBox="0 0 760 270" role="img" aria-label="时间加权价格趋势曲线"></svg>
+        <p id="trend-note" class="trend-note hidden"></p>
+      </div>
+
+      <div class="trend-table-section">
+        <div class="trend-section-head">
+          <h3>最近区间记录</h3>
+          <span id="trend-window-range" class="panel-hint num"></span>
+        </div>
+        <div class="table-wrap trend-table-wrap">
+          <table class="offer-table compact">
+            <thead>
+              <tr>
+                <th>开始时间</th>
+                <th>结束时间</th>
+                <th class="align-right">时长</th>
+                <th>状态</th>
+                <th class="align-right">规范价格</th>
+              </tr>
+            </thead>
+            <tbody id="trend-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261224e" defer></script>
+</body>
+</html>
