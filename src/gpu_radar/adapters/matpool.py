@@ -452,7 +452,7 @@ class MatPoolAdapter(ReadOnlyAdapter):
             if not _market(url):
                 raise AdapterError(status_code=200)
             try:
-                async with self._client.stream(
+                request = self._client.build_request(
                     "GET",
                     url,
                     headers={
@@ -460,8 +460,12 @@ class MatPoolAdapter(ReadOnlyAdapter):
                         "Accept-Language": "zh-CN,zh;q=0.9",
                         "User-Agent": "gpu-radar/0.1",
                     },
-                    follow_redirects=False,
-                ) as response:
+                )
+                # Strip any jar-attached cookies or auth per hop without mutating shared jar.
+                request.headers.pop("cookie", None)
+                request.headers.pop("authorization", None)
+                response = await self._client.send(request, stream=True, follow_redirects=False)
+                try:
                     if response.is_redirect:
                         location = response.headers.get("location")
                         if hop == 3 or not location:
@@ -475,9 +479,19 @@ class MatPoolAdapter(ReadOnlyAdapter):
                                 response.headers.get("Retry-After"), self._clock()
                             ),
                         )
+                    content_len = response.headers.get("content-length", "").strip()
+                    if (
+                        content_len.isascii()
+                        and content_len.isdigit()
+                        and int(content_len) > MAX_PAGE_BYTES
+                    ):
+                        raise AdapterError(status_code=200)
                     data = bytearray()
                     async for chunk in response.aiter_bytes(65536):
-                        if len(data) + len(chunk) > MAX_PAGE_BYTES:
+                        if (
+                            len(data) + len(chunk) > MAX_PAGE_BYTES
+                            or response.num_bytes_downloaded > MAX_PAGE_BYTES
+                        ):
                             raise AdapterError(status_code=200)
                         data.extend(chunk)
                     offers = parse_matpool_html(
@@ -486,6 +500,8 @@ class MatPoolAdapter(ReadOnlyAdapter):
                         ttl_seconds=self._ttl_seconds,
                     )
                     break
+                finally:
+                    await response.aclose()
             except httpx.HTTPError:
                 raise AdapterError(status_code=None) from None
             except (ArithmeticError, ValueError, RecursionError):

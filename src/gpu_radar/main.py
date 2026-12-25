@@ -20,6 +20,7 @@ from gpu_radar.adapters.aigalaxy import (
 )
 from gpu_radar.adapters.base import OfferPage, OfferQuery, ReadOnlyAdapter
 from gpu_radar.adapters.compshare import (
+    COMPSHARE_API_URL,
     COMPSHARE_PROVIDER,
     CompShareAdapter,
     CompShareConfig,
@@ -43,17 +44,40 @@ from gpu_radar.core.scheduler import (
     source_id,
     validate_identifier_alias,
 )
-from gpu_radar.db.writer import Statement, Writer, event, stamp
+from gpu_radar.db.writer import Statement, Writer, event, invalidate_history, stamp
 from gpu_radar.notifier.base import DeliveryPlan, Notification
 from gpu_radar.notifier.desktop import DesktopToastChannel, is_desktop_toast_supported
 from gpu_radar.notifier.queue import Limit, NotificationQueue, Quiet, Review, enqueue_sql
 from gpu_radar.notifier.queue import Priority as NoticePriority
 from gpu_radar.notifier.wechat_sandbox import (
+    WECHAT_CREDENTIAL_URL,
+    WECHAT_TEMPLATE_SEND_URL,
     WeChatSandboxChannel,
     WeChatSandboxConfig,
     protect_http_logs,
 )
 from gpu_radar.web.routes import Board, ProbeRequest, install_routes
+
+_MATCH_WAIT_SECONDS = 0.25
+
+
+def _endpoint(url: httpx.URL) -> tuple[str, bytes, bytes]:
+    # HTTPX sends "/" for an empty path. Ignore query parameters such as tokens.
+    return url.scheme, url.netloc, url.raw_path.partition(b"?")[0]
+
+
+_PRIVATE_ENDPOINTS = frozenset(
+    _endpoint(httpx.URL(url))
+    for url in (COMPSHARE_API_URL, WECHAT_CREDENTIAL_URL, WECHAT_TEMPLATE_SEND_URL)
+)
+
+
+async def _isolate_public_request(request: httpx.Request) -> None:
+    """Run after HTTPX merges client headers and cookies, including on redirects."""
+    if _endpoint(request.url) not in _PRIVATE_ENDPOINTS:
+        request.headers.pop("Cookie", None)
+        request.headers.pop("Authorization", None)
+
 
 MOCK_QUERY = OfferQuery(
     product="mock-gpu", credential_scope="public", region="local", endpoint="market"
@@ -234,9 +258,12 @@ class Runtime:
             for o in items
         )
 
-    async def _effects(self, item: Intent, revision: int) -> tuple[Statement, ...]:
+    async def _effects(
+        self, item: Intent, revision: int, *, first_pass_after: int | None = None
+    ) -> tuple[Statement, ...]:
         rows = await self.db.read(
-            "SELECT m.target,m.event_id,e.payload FROM matches m JOIN events e USING(event_id) "
+            "SELECT m.target,m.event_id,e.payload,e.seq FROM matches m "
+            "JOIN events e USING(event_id) "
             "WHERE intent_id=?",
             item.intent_id,
         )
@@ -262,11 +289,19 @@ class Runtime:
             same and previous.get("revision") == revision and previous.get("cost_micro") == units
         )
         uid = prior_id if unchanged else uuid4().hex
-        series = previous.get("series_id", prior_id) if same else uid
+        # If the first batch already created a hit, a late cheaper target revises
+        # that hit. Unsent groups get the new text, accepted groups stay settled.
+        same_series = same or (
+            first_pass_after is not None
+            and bool(rows)
+            and rows[0][3] > first_pass_after
+            and previous.get("revision") == revision
+        )
+        series = previous.get("series_id", prior_id) if same_series else uid
         now = self.clock()
         offer = match.offer
         excluded: frozenset[str] = frozenset()
-        if same and self.queue:
+        if same_series and self.queue:
             # Preserve acknowledgements across price revisions, including an ambiguous old send.
             delivered = await self.db.read(
                 "SELECT DISTINCT n.group_name FROM notifications n JOIN events e USING(event_id) "
@@ -346,11 +381,13 @@ class Runtime:
             self.queue.wake()
         return saved
 
-    async def check_intents(self) -> None:
+    async def check_intents(self, *, first_pass_after: int | None = None) -> None:
         self.intent_error = False
         for item in await self.db.intents():
             try:
-                actions = await self._effects(item, await self.db.revision(item.intent_id))
+                actions = await self._effects(
+                    item, await self.db.revision(item.intent_id), first_pass_after=first_pass_after
+                )
                 if actions:
                     await self.db.transaction(*actions)
                     if self.queue:
@@ -390,12 +427,51 @@ class Runtime:
             return result
 
     async def refresh(self, priority: Priority = Priority.MANUAL) -> list[Refresh]:
-        results = await asyncio.gather(
-            *(self.scheduler.refresh(q, priority) for q in self.scheduler.adapters)
-        )
+        async def fetch(query: OfferQuery) -> Refresh:
+            try:
+                return await self.scheduler.refresh(query, priority)
+            except Exception:
+                source = source_id(query)
+                scope = scope_of(query)
+                now = self.clock()
+                await self.db.transaction(
+                    ("UPDATE snapshots SET valid=0 WHERE health_key=?", (scope.key,)),
+                    *invalidate_history(scope.key, now),
+                    (
+                        "UPDATE provider_health SET payload=json_set(payload,'$.status','yellow') "
+                        "WHERE health_key=? AND json_extract(payload,'$.status')='green'",
+                        (scope.key,),
+                    ),
+                    event(
+                        "alert",
+                        {
+                            "product": query.product,
+                            "endpoint": query.endpoint,
+                            "reason": "refresh_error",
+                        },
+                        now,
+                    ),
+                )
+                return Refresh(source, "error")
+
+        first_pass_after = None
+        if len(self.scheduler.adapters) > 1:
+            first_pass_after = int(
+                (await self.db.read("SELECT COALESCE(MAX(seq),0) FROM events"))[0][0]
+            )
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(fetch(q)) for q in self.scheduler.adapters]
+            pending = set(tasks)
+            while pending:
+                _, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if pending:
+                    _, pending = await asyncio.wait(pending, timeout=_MATCH_WAIT_SECONDS)
+                if pending:
+                    async with self.board.lock:
+                        await self.check_intents(first_pass_after=first_pass_after)
         async with self.board.lock:
-            await self.check_intents()
-        return list(results)
+            await self.check_intents(first_pass_after=first_pass_after)
+        return [task.result() for task in tasks]
 
     async def poll(self) -> None:
         while not self.stop.is_set():
@@ -516,7 +592,11 @@ def _build_app(
             desktop_supported = is_desktop_toast_supported()
             if live:
                 protect_http_logs()
-                client = await stack.enter_async_context(httpx.AsyncClient(timeout=20))
+                client = await stack.enter_async_context(
+                    httpx.AsyncClient(
+                        timeout=20, event_hooks={"request": [_isolate_public_request]}
+                    )
+                )
                 sources[default_matpool_query()] = MatPoolAdapter(client, clock=clock)
                 sources[default_gpuhome_query()] = GpuhomeAdapter(client, clock=clock)
                 sources[default_aigalaxy_query()] = AigalaxyAdapter(

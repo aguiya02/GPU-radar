@@ -54,9 +54,7 @@ KEYS = ("WECHAT_APP_ID", "WECHAT_APP_SECRET", "WECHAT_OPENID", "WECHAT_TEMPLATE_
 DATACENTERS = {"code": 0, "data": [{"data_center_id": 28, "data_center_name": "江苏A站"}]}
 
 
-def mock_public_posts(
-    router: respx.MockRouter, galaxy_model: str, xiangong_model: str
-) -> dict[str, respx.Route]:
+def public_payloads(galaxy_model: str, xiangong_model: str) -> dict[str, object]:
     options = {"district_selector": [{"value": "east", "label": "华东"}]}
     selector = {
         "all_gputypes": [galaxy_model],
@@ -69,12 +67,18 @@ def mock_public_posts(
         "max": 1,
         "data_center": [{"id": 1, "name": "北京"}],
     }
-    payloads: dict[str, object] = {
+    return {
         AIGALAXY_OPTIONS_URL: {"status": 0, "data": options},
         AIGALAXY_SELECTOR_URL: {"status": 0, "data": selector},
         AIGALAXY_PRICEINFO_URL: {"status": 0, "data": prices},
         XIANGONGYUN_LIST_URL: {"code": 200, "data": [machine]},
     }
+
+
+def mock_public_posts(
+    router: respx.MockRouter, galaxy_model: str, xiangong_model: str
+) -> dict[str, respx.Route]:
+    payloads = public_payloads(galaxy_model, xiangong_model)
 
     def public_post(request: httpx.Request) -> httpx.Response:
         assert "cookie" not in request.headers and "authorization" not in request.headers
@@ -279,6 +283,30 @@ def test_invalid_cli_cannot_start_live(args: list[str]) -> None:
     live.assert_not_called()
 
 
+def dispatch_compshare(req: httpx.Request) -> httpx.Response:
+    action = parse_qs(req.content.decode())["Action"][0]
+    data: dict[str, dict[str, object]] = {
+        "DescribeCompShareSupportZone": {"ZoneInfo": [{"Region": "r", "Zone": "z"}]},
+        "DescribeAvailableCompShareInstanceTypes": {
+            "AvailableInstanceTypes": [
+                {
+                    "Name": "A30",
+                    "Zone": "z",
+                    "MachineSizes": [{"Gpu": 1, "Collection": [{"Cpu": 4, "Memory": [8]}]}],
+                }
+            ]
+        },
+        "DescribeCompShareImages": {"ImageSet": [{"ImageId": "img", "Status": "Available"}]},
+        "CheckCompShareResourceCapacity": {
+            "Specs": [{"Gpu": 1, "Cpu": 4, "Mem": 8, "ResourceEnough": True}]
+        },
+        "GetCompShareInstancePrice": {
+            "PriceDetails": [{"ChargeType": "Postpay", "Instance": 1, "SystemDisks": 0}]
+        },
+    }
+    return httpx.Response(200, json={"RetCode": 0, **data[action]})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_status", [502, 429])
 @pytest.mark.parametrize("failed", ["matpool", "gpuhome", "aigalaxy", "xiangongyun", "compshare"])
@@ -294,29 +322,6 @@ async def test_five_market_wiring_and_failure_isolation(
     )
     app = create_live_app(settings, clock=lambda: NOW)
     sent: list[bytes] = []
-
-    def dispatch(req: httpx.Request) -> httpx.Response:
-        action = parse_qs(req.content.decode())["Action"][0]
-        data: dict[str, dict[str, object]] = {
-            "DescribeCompShareSupportZone": {"ZoneInfo": [{"Region": "r", "Zone": "z"}]},
-            "DescribeAvailableCompShareInstanceTypes": {
-                "AvailableInstanceTypes": [
-                    {
-                        "Name": "A30",
-                        "Zone": "z",
-                        "MachineSizes": [{"Gpu": 1, "Collection": [{"Cpu": 4, "Memory": [8]}]}],
-                    }
-                ]
-            },
-            "DescribeCompShareImages": {"ImageSet": [{"ImageId": "img", "Status": "Available"}]},
-            "CheckCompShareResourceCapacity": {
-                "Specs": [{"Gpu": 1, "Cpu": 4, "Mem": 8, "ResourceEnough": True}]
-            },
-            "GetCompShareInstancePrice": {
-                "PriceDetails": [{"ChargeType": "Postpay", "Instance": 1, "SystemDisks": 0}]
-            },
-        }
-        return httpx.Response(200, json={"RetCode": 0, **data[action]})
 
     def deliver(req: httpx.Request) -> httpx.Response:
         sent.append(req.content)
@@ -338,7 +343,7 @@ async def test_five_market_wiring_and_failure_isolation(
             "gpuhome": router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 150)),
             "aigalaxy": posts[AIGALAXY_SELECTOR_URL],
             "xiangongyun": posts[XIANGONGYUN_LIST_URL],
-            "compshare": router.post(COMPSHARE_API_URL).mock(side_effect=dispatch),
+            "compshare": router.post(COMPSHARE_API_URL).mock(side_effect=dispatch_compshare),
         }
         router.get(WECHAT_CREDENTIAL_URL).respond(200, json={"access_token": "fake"})
         router.post(WECHAT_TEMPLATE_SEND_URL).mock(side_effect=deliver)
@@ -389,4 +394,115 @@ async def test_five_market_wiring_and_failure_isolation(
             (stale,) = data["reference"]
             assert stale["provider"] == failed and stale["availability"] == "unknown"
             assert "query_unknown" in stale["reasons"] and stale["deal"]["current_price"] is None
+        assert shared.is_closed
+
+
+@pytest.mark.asyncio
+async def test_public_redirects_and_refresh_keep_private_sessions(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=tmp_path,
+        credentials={
+            key: SecretStr("offline")
+            for key in (*KEYS, "COMPSHARE_PUBLIC_KEY", "COMPSHARE_PRIVATE_KEY")
+        },
+    )
+    app = create_live_app(cfg, clock=lambda: NOW)
+    payloads = public_payloads("A30", "A30")
+    payloads[GPUHOME_DATACENTERS_URL] = DATACENTERS
+    payloads[GPUHOME_PRODUCTS_URL] = products("A30", 150)
+    counts: dict[str, int] = {}
+    second_round = asyncio.Event()
+    private_quote = asyncio.Event()
+    delivered = asyncio.Event()
+    fake_receipt = {"access_token": "offline-token"}
+
+    async def public(request: httpx.Request) -> httpx.Response:
+        assert "cookie" not in request.headers and "authorization" not in request.headers
+        url = str(request.url)
+        counts[url] = counts.get(url, 0) + 1
+        if counts[url] == 1:
+            return httpx.Response(
+                307, headers={"Location": url, "Set-Cookie": "redirect=sample; Path=/; Secure"}
+            )
+        headers = {"Set-Cookie": "public=sample; Path=/; Secure"}
+        if url == MATPOOL_MARKET_URL:
+            if counts[url] == 3:
+                second_round.set()
+                await private_quote.wait()
+                await delivered.wait()
+            return httpx.Response(200, text=MARKET, headers=headers)
+        return httpx.Response(200, json=payloads[url], headers=headers)
+
+    def private(request: httpx.Request) -> httpx.Response:
+        if request.url.host == httpx.URL(COMPSHARE_API_URL).host:
+            if second_round.is_set():
+                assert request.headers["authorization"] == "Bearer offline"
+                assert "private=comp" in request.headers["cookie"]
+                private_quote.set()
+            result = dispatch_compshare(request)
+            result.headers["Set-Cookie"] = "private=comp; Path=/; Secure"
+            return result
+        assert request.headers["authorization"] == "Bearer offline"
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json=fake_receipt,
+                headers={"Set-Cookie": "private=wechat; Path=/; Secure"},
+            )
+        assert "private=wechat" in request.headers["cookie"]
+        assert request.url.params["access_token"] == fake_receipt["access_token"]
+        assert "优云智算" in json.loads(request.content)["data"]["gpu"]["value"]
+        delivered.set()
+        return httpx.Response(200, json={"errcode": 0})
+
+    async def ambient_headers(request: httpx.Request) -> None:
+        # Simulate a client-level credential added after the adapters built their requests.
+        request.headers["Authorization"] = "Bearer offline"
+        if str(request.url) in counts:
+            request.headers["Cookie"] = "ambient=sample"
+
+    with (
+        respx.mock(assert_all_mocked=True, assert_all_called=True) as router,
+        patch("gpu_radar.main.is_desktop_toast_supported", return_value=False),
+        patch("gpu_radar.main.MatPoolAdapter", wraps=MatPoolAdapter) as mat,
+    ):
+        for url in (MATPOOL_MARKET_URL, GPUHOME_DATACENTERS_URL, GPUHOME_PRODUCTS_URL):
+            router.get(url).mock(side_effect=public)
+        for url in (
+            AIGALAXY_OPTIONS_URL,
+            AIGALAXY_SELECTOR_URL,
+            AIGALAXY_PRICEINFO_URL,
+            XIANGONGYUN_LIST_URL,
+        ):
+            router.post(url).mock(side_effect=public)
+        router.post(COMPSHARE_API_URL).mock(side_effect=private)
+        router.get(WECHAT_CREDENTIAL_URL).mock(side_effect=private)
+        send = router.post(WECHAT_TEMPLATE_SEND_URL).mock(side_effect=private)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1/api/v1/"
+            ) as session,
+        ):
+            shared: httpx.AsyncClient = mat.call_args.args[0]
+            assert len((await session.get("offers")).json()["live"]) == 5
+            assert len(counts) == 7 and set(counts.values()) == {2}
+            shared.event_hooks["request"].insert(0, ambient_headers)
+            async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                refresh = tasks.create_task(session.post("refresh"))
+                await second_round.wait()
+                response = await session.post(
+                    "intents", json={"gpu_model_norm": "A30", "gpu_count": 1, "runtime_minutes": 60}
+                )
+                assert response.status_code == 201
+            assert [r["status"] for r in refresh.result().json()["results"]] == ["published"] * 5
+            assert send.call_count == 1 and private_quote.is_set() and delivered.is_set()
+            for url in (
+                MATPOOL_MARKET_URL,
+                GPUHOME_PRODUCTS_URL,
+                AIGALAXY_SELECTOR_URL,
+                AIGALAXY_PRICEINFO_URL,
+                XIANGONGYUN_LIST_URL,
+            ):
+                assert counts[url] == 3
         assert shared.is_closed

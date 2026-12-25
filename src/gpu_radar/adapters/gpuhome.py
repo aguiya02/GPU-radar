@@ -46,8 +46,12 @@ GPUHOME_MINIMUM_CHARGE: Final[Decimal] = Decimal("0.01")
 GPUHOME_DISK_NOTE: Final[str] = "含默认系统盘/数据盘与常规网络，扩容与超额文件存储另计"
 
 MAX_JSON_BYTES: Final[int] = 4 * 1024 * 1024
+MAX_JSON_DEPTH: Final[int] = 32
+MAX_LABEL_LEN: Final[int] = 128
+MAX_GPU_COUNT: Final[int] = 1024
+MAX_DATACENTERS: Final[int] = 512
 MAX_PRODUCTS: Final[int] = 512
-MAX_SKUS: Final[int] = 4096
+MAX_SKUS: Final[int] = 2048
 _GIB: Final[int] = 1024 * 1024 * 1024
 _CENTS_DIVISOR: Final[Decimal] = Decimal(100)
 
@@ -124,17 +128,55 @@ def _as_list(value: object) -> list[object] | None:
     return list(value)  # pyright: ignore[reportUnknownArgumentType]
 
 
-def _as_str(value: object) -> str | None:
+def _as_str(value: object, *, max_len: int = MAX_LABEL_LEN) -> str | None:
     if isinstance(value, str):
         stripped = value.strip()
-        return stripped if stripped else None
+        if not stripped or len(stripped) > max_len:
+            return None
+        return stripped
     return None
+
+
+def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Reject deeply nested JSON before parsing (O(n), zero recursion)."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeded")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
 
 
 def _as_exact_int(value: object) -> int | None:
     if type(value) is int:
         return value
     return None
+
+
+def _optional_exact_int(
+    mapping: dict[str, object], key: str, *, status_code: int
+) -> tuple[bool, int | None]:
+    """Distinguish absent/null from malformed non-integer values (never silently fall back)."""
+    if key not in mapping or mapping[key] is None:
+        return False, None
+    val = mapping[key]
+    if type(val) is int:
+        return True, val
+    raise AdapterError(status_code=status_code)
 
 
 def normalize_gpuhome_gpu(raw_name: str) -> str:
@@ -187,7 +229,7 @@ def parse_gpuhome_datacenters(
     if _as_exact_int(payload.get("code")) != 0:
         raise AdapterError(status_code=status_code)
     items = _as_list(payload.get("data"))
-    if items is None:
+    if items is None or len(items) > MAX_DATACENTERS:
         raise AdapterError(status_code=status_code)
     result: dict[int, str] = {}
     for entry in items:
@@ -244,18 +286,27 @@ def parse_gpuhome_products(
             raise AdapterError(status_code=status_code)
 
         vram_gb = _bytes_to_gb(vram_bytes)
-        sys_disk_bytes = _as_exact_int(product.get("sys_disk_size"))
-        data_disk_bytes = _as_exact_int(product.get("data_disk_size"))
+        _, sys_disk_bytes = _optional_exact_int(product, "sys_disk_size", status_code=status_code)
+        _, data_disk_bytes = _optional_exact_int(product, "data_disk_size", status_code=status_code)
         if (sys_disk_bytes is not None and sys_disk_bytes < 0) or (
             data_disk_bytes is not None and data_disk_bytes < 0
         ):
             raise AdapterError(status_code=status_code)
         total_disk_bytes = (sys_disk_bytes or 0) + (data_disk_bytes or 0)
         disk_gb = _bytes_to_gb(total_disk_bytes) if total_disk_bytes > 0 else None
-        product_price_cents = _as_exact_int(product.get("current_price"))
-        product_cpu = _as_exact_int(product.get("cpu_per_gpu"))
-        product_mem = _as_exact_int(product.get("mem_per_gpu"))
-        product_gpu_num = _as_exact_int(product.get("gpu_num"))
+        _, product_price_cents = _optional_exact_int(
+            product, "current_price", status_code=status_code
+        )
+        _, product_cpu = _optional_exact_int(product, "cpu_per_gpu", status_code=status_code)
+        _, product_mem = _optional_exact_int(product, "mem_per_gpu", status_code=status_code)
+        _, product_gpu_num = _optional_exact_int(product, "gpu_num", status_code=status_code)
+        if (
+            (product_price_cents is not None and product_price_cents < 0)
+            or (product_cpu is not None and product_cpu < 0)
+            or (product_mem is not None and product_mem < 0)
+            or (product_gpu_num is not None and product_gpu_num <= 0)
+        ):
+            raise AdapterError(status_code=status_code)
 
         skus = _as_list(product.get("product_skus"))
         if skus is None:
@@ -272,13 +323,25 @@ def parse_gpuhome_products(
             sku_id = _as_exact_int(sku.get("gpu_sku_id"))
             sku_code = _as_str(sku.get("gpu_sku_code"))
             dc_id = _as_exact_int(sku.get("datacenter_id"))
-            gpu_count = _as_exact_int(sku.get("gpu_num"))
-            if gpu_count is None:
-                gpu_count = product_gpu_num
+            sku_gpu_present, sku_gpu_num = _optional_exact_int(
+                sku, "gpu_num", status_code=status_code
+            )
+            gpu_count = sku_gpu_num if sku_gpu_present else product_gpu_num
             nodes_left = _as_exact_int(sku.get("nodes_left"))
-            price_cents = _as_exact_int(sku.get("current_price"))
-            if price_cents is None:
+            sku_price_present, sku_price_cents = _optional_exact_int(
+                sku, "current_price", status_code=status_code
+            )
+            if sku_price_present:
+                price_cents = sku_price_cents
+            elif (
+                product_price_cents is not None
+                and product_gpu_num is not None
+                and gpu_count == product_gpu_num
+            ):
+                # Inherit parent price only when SKU price is absent and card count matches parent.
                 price_cents = product_price_cents
+            else:
+                price_cents = None
 
             if (
                 sku_id is None
@@ -287,6 +350,7 @@ def parse_gpuhome_products(
                 or dc_id < 0
                 or gpu_count is None
                 or gpu_count <= 0
+                or gpu_count > MAX_GPU_COUNT
                 or nodes_left is None
                 or nodes_left < 0
                 or price_cents is None
@@ -307,12 +371,14 @@ def parse_gpuhome_products(
             except ValueError:
                 per_gpu_hourly = None
 
-            cpu_per_gpu = _as_exact_int(sku.get("cpu_per_gpu"))
-            if cpu_per_gpu is None:
-                cpu_per_gpu = product_cpu
-            mem_per_gpu = _as_exact_int(sku.get("mem_per_gpu"))
-            if mem_per_gpu is None:
-                mem_per_gpu = product_mem
+            sku_cpu_present, sku_cpu = _optional_exact_int(
+                sku, "cpu_per_gpu", status_code=status_code
+            )
+            cpu_per_gpu = sku_cpu if sku_cpu_present else product_cpu
+            sku_mem_present, sku_mem = _optional_exact_int(
+                sku, "mem_per_gpu", status_code=status_code
+            )
+            mem_per_gpu = sku_mem if sku_mem_present else product_mem
             if (cpu_per_gpu is not None and cpu_per_gpu < 0) or (
                 mem_per_gpu is not None and mem_per_gpu < 0
             ):
@@ -414,7 +480,7 @@ class GpuhomeAdapter(ReadOnlyAdapter):
             if not _allowed_url(url):
                 raise AdapterError(status_code=200)
             try:
-                async with self._client.stream(
+                request = self._client.build_request(
                     "GET",
                     url,
                     headers={
@@ -422,8 +488,12 @@ class GpuhomeAdapter(ReadOnlyAdapter):
                         "Accept-Language": "zh-CN,zh;q=0.9",
                         "User-Agent": "gpu-radar/0.2",
                     },
-                    follow_redirects=False,
-                ) as response:
+                )
+                # Strip any jar-attached cookies or auth per hop without mutating shared jar.
+                request.headers.pop("cookie", None)
+                request.headers.pop("authorization", None)
+                response = await self._client.send(request, stream=True, follow_redirects=False)
+                try:
                     if response.is_redirect:
                         location = response.headers.get("location")
                         if hop == 3 or not location:
@@ -437,16 +507,30 @@ class GpuhomeAdapter(ReadOnlyAdapter):
                                 response.headers.get("Retry-After"), self._clock()
                             ),
                         )
+                    content_len = response.headers.get("content-length", "").strip()
+                    if (
+                        content_len.isascii()
+                        and content_len.isdigit()
+                        and int(content_len) > MAX_JSON_BYTES
+                    ):
+                        raise AdapterError(status_code=200)
                     data = bytearray()
                     async for chunk in response.aiter_bytes(65536):
-                        if len(data) + len(chunk) > MAX_JSON_BYTES:
+                        if (
+                            len(data) + len(chunk) > MAX_JSON_BYTES
+                            or response.num_bytes_downloaded > MAX_JSON_BYTES
+                        ):
                             raise AdapterError(status_code=200)
                         data.extend(chunk)
-                    parsed: object = json.loads(data.decode("utf-8"), parse_float=Decimal)
+                    text = data.decode("utf-8")
+                    _check_json_depth(text)
+                    parsed: object = json.loads(text, parse_float=Decimal)
                     doc = _as_dict(parsed)
                     if doc is None:
                         raise AdapterError(status_code=200)
                     return doc
+                finally:
+                    await response.aclose()
             except httpx.HTTPError:
                 raise AdapterError(status_code=None) from None
             except (UnicodeError, ValueError, RecursionError, ArithmeticError):

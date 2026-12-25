@@ -147,11 +147,53 @@ def representative_offers(offers: Iterable[GPUOffer]) -> dict[str, GPUOffer]:
             offer.offer_id,
         )
 
-    selected: dict[str, GPUOffer] = {}
+    latest: dict[str, list[GPUOffer]] = {}
     for offer in offers:
-        previous = selected.get(offer.config_hash)
-        if previous is None or rank(offer) > rank(previous):
-            selected[offer.config_hash] = offer
+        group = latest.setdefault(offer.config_hash, [])
+        if group and offer.fetched_at > group[0].fetched_at:
+            group.clear()
+        if not group or offer.fetched_at == group[0].fetched_at:
+            group.append(offer)
+
+    selected: dict[str, GPUOffer] = {}
+    for config, group in latest.items():
+        if len(group) == 1:
+            selected[config] = group[0]
+            continue
+        best = max(group, key=lambda o: (rank(o), o.model_dump_json()))
+        # Lower simultaneous quotes are interchangeable only for the same terms
+        # and evidence. Never infer stock by choosing the more optimistic row.
+        ignored = {
+            "offer_id",
+            "raw_price",
+            "price_cny_per_gpu_hour",
+            "total_cny_per_hour",
+            "price_expires_at",
+            "stock_expires_at",
+            "expires_at",
+        }
+        terms = best.model_dump(exclude=ignored)
+        if any(
+            row.model_dump(exclude=ignored) != terms
+            or (history_price(row) is None) != (history_price(best) is None)
+            or evaluate_evidence(row, now=row.fetched_at).is_live
+            != evaluate_evidence(best, now=best.fetched_at).is_live
+            for row in group
+        ):
+            best = best.model_copy(
+                update={
+                    "availability": Availability.UNKNOWN,
+                    "available_count": None,
+                    "count_unit": None,
+                    "stock_level": StockLevel.S0,
+                    "price_level": PriceLevel.P0,
+                    "raw_price": None,
+                    "package_terms": None,
+                    "price_cny_per_gpu_hour": None,
+                    "total_cny_per_hour": None,
+                }
+            )
+        selected[config] = best
     return selected
 
 

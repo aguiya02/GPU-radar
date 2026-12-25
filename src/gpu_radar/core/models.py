@@ -31,10 +31,10 @@ Amount = Annotated[
     Field(ge=0, allow_inf_nan=False),
     BeforeValidator(_exact_input),
 ]
-Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 Minutes = Annotated[int, Field(strict=True, ge=0)]
 Duration = Annotated[int, Field(strict=True, gt=0)]
-CardCount = Annotated[int, Field(strict=True, gt=0)]
+CardCount = Annotated[int, Field(strict=True, gt=0, le=1024)]
 CostItem = Literal["disk_cost", "network_cost", "image_cost", "one_off_cost"]
 
 

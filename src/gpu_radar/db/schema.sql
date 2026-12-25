@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS snapshots (
     source TEXT PRIMARY KEY, version INTEGER NOT NULL, health_key TEXT NOT NULL,
     valid INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS source_observations (
+    source TEXT PRIMARY KEY REFERENCES snapshots ON DELETE CASCADE,
+    observed_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS offers (
     source TEXT NOT NULL REFERENCES snapshots ON DELETE CASCADE,
     position INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(source,position)
@@ -78,6 +82,16 @@ CREATE INDEX IF NOT EXISTS ix_pending ON notifications(status,priority,due);
 CREATE INDEX IF NOT EXISTS ix_delivery_group ON notifications(group_name,status,priority,due);
 CREATE INDEX IF NOT EXISTS ix_hit_series ON events(json_extract(payload,'$.series_id'))
     WHERE kind='intent_hit';
+-- A reprice replaces matches.event_id, but each group's receipt can be on an older hit.
+CREATE VIEW IF NOT EXISTS active_hit_receipts AS
+WITH active(series) AS (
+    SELECT COALESCE(json_extract(e.payload,'$.series_id'),e.event_id)
+    FROM matches m JOIN events e USING(event_id)
+)
+SELECT DISTINCT n.event_id
+FROM notifications n JOIN events e USING(event_id)
+WHERE e.kind='intent_hit' AND n.status IN ('sent','unknown','sending','error')
+AND COALESCE(json_extract(e.payload,'$.series_id'),e.event_id) IN (SELECT series FROM active);
 CREATE TABLE IF NOT EXISTS channel_limits (
     channel TEXT NOT NULL, day TEXT NOT NULL, used INTEGER NOT NULL,
     quota INTEGER, reserved INTEGER NOT NULL, PRIMARY KEY(channel,day)

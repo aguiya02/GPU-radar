@@ -27,7 +27,6 @@ from gpu_radar.core.history import (
     history_price,
     normalize_intervals,
     price_unit,
-    representative_offers,
 )
 from gpu_radar.core.models import Amount, Availability, Contract, Duration, GPUOffer, Intent, Label
 from gpu_radar.core.pricing import CostEstimate, calculate_task_cost
@@ -169,6 +168,7 @@ def _deal(
 ) -> Json:
     result = evaluate_deal(intervals, current_price=current, now=now, window=timedelta(hours=hours))
     return {
+        "price_scope": "base_price",
         "is_good_deal": result.is_good_deal,
         "weighted_mean": _money(result.weighted_mean),
         "p20": _money(result.p20),
@@ -225,7 +225,7 @@ class Listing:
             estimate_status=self.cost.status,
             missing=self.cost.missing,
             ranked=ranked,
-            deal=self.deal,
+            deal={**self.deal, "badge_eligible": ranked} if self.deal is not None else None,
         )
         return data
 
@@ -300,7 +300,7 @@ class Board:
         unit = market.units.get(key, "cny_per_hour")
         current = None
         if market.offers:
-            offer = representative_offers(item for _, _, _, item in market.offers)[config_hash]
+            offer = market.offers[0][3]
             unit = price_unit(offer)
             if market.offers[0][2] and evaluate_evidence(offer, now=now).is_live:
                 current = history_price(offer)

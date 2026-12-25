@@ -32,6 +32,7 @@
   };
 
   const MAX_KNOWN_MODELS = 200;
+  const RENDER_BATCH_SIZE = 80;
 
   const NOTIFY_REASON_LABELS = {
     missing_wechat_credentials: "未配齐微信凭据",
@@ -83,7 +84,18 @@
     eventSource: null,
     refreshTimer: null,
     expiryTimer: null,
-    trend: { open: false, source: "", configHash: "", title: "", windowHours: 168 },
+    trend: {
+      open: false,
+      source: "",
+      configHash: "",
+      title: "",
+      windowHours: 168,
+      ranked: false,
+      bucket: "reference",
+      renderedKey: "",
+      renderedData: null,
+      renderedAt: "",
+    },
     generation: { offers: 0, health: 0, intents: 0, history: 0 },
   };
 
@@ -394,8 +406,14 @@
     if (!deal || typeof deal !== "object") return null;
     const box = node("div", "deal-inline");
     const reasons = Array.isArray(deal.reasons) ? deal.reasons : [];
+    const badgeAllowed = Boolean(
+      allowGoodBadge &&
+        offer.ranked === true &&
+        offer.evidence_live !== false &&
+        deal.badge_eligible !== false
+    );
 
-    if (allowGoodBadge && deal.is_good_deal) {
+    if (badgeAllowed && deal.is_good_deal) {
       box.appendChild(node("span", "deal-badge deal-badge-good", "近 7 天好价"));
       box.appendChild(
         buildDealMeta(`≤ P20 ${formatYuan(deal.p20)}`, `均价 ${formatYuan(deal.weighted_mean)}`)
@@ -403,7 +421,7 @@
       return box;
     }
 
-    if (allowGoodBadge && reasons.length === 1 && reasons[0] === "constant_price") {
+    if (badgeAllowed && reasons.length === 1 && reasons[0] === "constant_price") {
       box.appendChild(node("span", "deal-badge deal-badge-neutral", "7 天恒价"));
       box.appendChild(
         buildDealMeta(`均价 ${formatYuan(deal.weighted_mean)}`, `覆盖 ${formatPercent(deal.query_coverage)}`)
@@ -411,7 +429,7 @@
       return box;
     }
 
-    if (allowGoodBadge && reasons.length === 1 && reasons[0] === "above_p20") {
+    if (badgeAllowed && reasons.length === 1 && reasons[0] === "above_p20") {
       box.appendChild(node("span", "deal-badge deal-badge-neutral", "高于 P20"));
       box.appendChild(
         buildDealMeta(`P20 ${formatYuan(deal.p20)}`, `均价 ${formatYuan(deal.weighted_mean)}`)
@@ -421,7 +439,7 @@
 
     if (deal.weighted_mean !== null && deal.weighted_mean !== undefined) {
       box.appendChild(
-        node("span", "deal-badge deal-badge-muted", allowGoodBadge ? "样本积累中" : "历史参考")
+        node("span", "deal-badge deal-badge-muted", badgeAllowed ? "样本积累中" : "基础价参考")
       );
       box.appendChild(
         buildDealMeta(`均价 ${formatYuan(deal.weighted_mean)}`, `覆盖 ${formatPercent(deal.query_coverage)}`)
@@ -468,8 +486,39 @@
     btn.setAttribute("aria-label", label);
   }
 
+  function renderRowsBatched(tbody, items, buildRow, emptyText, colSpan, generation) {
+    tbody.replaceChildren();
+    if (!items.length) {
+      const tr = document.createElement("tr");
+      const td = node("td", "empty-cell", emptyText);
+      td.colSpan = colSpan;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    let offset = 0;
+    const appendChunk = () => {
+      if (generation !== state.generation.offers) return;
+      const end = Math.min(offset + RENDER_BATCH_SIZE, items.length);
+      const container =
+        typeof document.createDocumentFragment === "function"
+          ? document.createDocumentFragment()
+          : tbody;
+      for (let idx = offset; idx < end; idx++) {
+        container.appendChild(buildRow(items[idx], idx));
+      }
+      if (container !== tbody) tbody.appendChild(container);
+      offset = end;
+      if (offset < items.length) {
+        window.setTimeout(appendChunk, 0);
+      }
+    };
+    appendChunk();
+  }
+
   function renderOffers(data) {
     window.clearTimeout(state.expiryTimer);
+    const renderGen = state.generation.offers;
     const now = Date.now();
     const fresh = item => expiry(item) > now;
     const live = (data.live || []).filter(fresh);
@@ -493,7 +542,14 @@
     updateDatalist();
 
     el("kpi-live").textContent = String(live.length);
-    const goodDealsCount = live.filter((item) => item.deal && item.deal.is_good_deal === true).length;
+    const goodDealsCount = live.filter(
+      (item) =>
+        item.ranked === true &&
+        item.evidence_live !== false &&
+        item.deal &&
+        item.deal.is_good_deal === true &&
+        item.deal.badge_eligible !== false
+    ).length;
     const goodDealsEl = el("kpi-good-deals");
     if (goodDealsEl) {
       goodDealsEl.textContent = String(goodDealsCount);
@@ -511,15 +567,10 @@
     el("live-subtitle").textContent = `按 ${data.runtime_minutes} 分钟预计任务总花费升序 · 须满足 S2+/P2+ 且未过期`;
 
     const liveBody = el("live-tbody");
-    liveBody.replaceChildren();
-    if (!live.length) {
-      const tr = document.createElement("tr");
-      const td = node("td", "empty-cell", "当前筛选条件下暂无符合 S2+/P2+ 准入标准的实时有货条目");
-      td.colSpan = 8;
-      tr.appendChild(td);
-      liveBody.appendChild(tr);
-    } else {
-      live.forEach((offer, idx) => {
+    renderRowsBatched(
+      liveBody,
+      live,
+      (offer, idx) => {
         const tr = document.createElement("tr");
 
         const rankTd = document.createElement("td");
@@ -552,51 +603,56 @@
 
         tr.appendChild(buildEvidenceCell(offer));
         tr.appendChild(buildLinkCell(offer, "直达核验"));
-        liveBody.appendChild(tr);
-      });
-    }
+        return tr;
+      },
+      "当前筛选条件下暂无符合 S2+/P2+ 准入标准的实时有货条目",
+      8,
+      renderGen
+    );
 
     const unrankedSection = el("unranked-section");
     const unrankedBody = el("unranked-tbody");
-    unrankedBody.replaceChildren();
     if (unranked.length) {
       unrankedSection.classList.remove("hidden");
-      unranked.forEach((offer) => {
-        const tr = document.createElement("tr");
-        tr.appendChild(buildProviderCell(offer));
-        tr.appendChild(buildSpecCell(offer));
-        const priceTd = node("td", "align-right num");
-        priceTd.appendChild(node("div", "cell-main", unitPrice(offer)));
-        const unrankedDeal = buildDealInline(offer, true);
-        if (unrankedDeal) priceTd.appendChild(unrankedDeal);
-        tr.appendChild(priceTd);
+      renderRowsBatched(
+        unrankedBody,
+        unranked,
+        (offer) => {
+          const tr = document.createElement("tr");
+          tr.appendChild(buildProviderCell(offer));
+          tr.appendChild(buildSpecCell(offer));
+          const priceTd = node("td", "align-right num");
+          priceTd.appendChild(node("div", "cell-main", unitPrice(offer)));
+          const unrankedDeal = buildDealInline(offer, false);
+          if (unrankedDeal) priceTd.appendChild(unrankedDeal);
+          tr.appendChild(priceTd);
 
-        const missTd = document.createElement("td");
-        const tags = node("div", "tag-row");
-        (offer.missing || []).forEach((m) => {
-          tags.appendChild(node("span", "tag tag-warn", MISSING_LABELS[m] || m));
-        });
-        missTd.appendChild(tags);
-        tr.appendChild(missTd);
+          const missTd = document.createElement("td");
+          const tags = node("div", "tag-row");
+          (offer.missing || []).forEach((m) => {
+            tags.appendChild(node("span", "tag tag-warn", MISSING_LABELS[m] || m));
+          });
+          missTd.appendChild(tags);
+          tr.appendChild(missTd);
 
-        tr.appendChild(buildEvidenceCell(offer));
-        tr.appendChild(buildLinkCell(offer, "直达核验"));
-        unrankedBody.appendChild(tr);
-      });
+          tr.appendChild(buildEvidenceCell(offer));
+          tr.appendChild(buildLinkCell(offer, "直达核验"));
+          return tr;
+        },
+        "",
+        6,
+        renderGen
+      );
     } else {
+      unrankedBody.replaceChildren();
       unrankedSection.classList.add("hidden");
     }
 
     const refBody = el("ref-tbody");
-    refBody.replaceChildren();
-    if (!reference.length) {
-      const tr = document.createElement("tr");
-      const td = node("td", "empty-cell", "参考区当前为空");
-      td.colSpan = 6;
-      tr.appendChild(td);
-      refBody.appendChild(tr);
-    } else {
-      reference.forEach((offer) => {
+    renderRowsBatched(
+      refBody,
+      reference,
+      (offer) => {
         const tr = document.createElement("tr");
         tr.appendChild(buildProviderCell(offer));
         tr.appendChild(buildSpecCell(offer));
@@ -616,9 +672,12 @@
         tr.appendChild(reasonTd);
 
         tr.appendChild(buildLinkCell(offer, "直达平台"));
-        refBody.appendChild(tr);
-      });
-    }
+        return tr;
+      },
+      "参考区当前为空",
+      6,
+      renderGen
+    );
   }
 
   function renderIntents(intents) {
@@ -754,35 +813,51 @@
     const unit = priceUnitLabel(data.price_unit || deal.price_unit);
     const hours = data.window_hours || deal.window_hours || state.trend.windowHours;
 
-    const statusCard = node("div", `trend-metric ${deal.is_good_deal ? "good" : ""}`);
-    statusCard.appendChild(node("span", "trend-metric-label", `近 ${hours}h 好价判定`));
-    statusCard.appendChild(
-      node("strong", "trend-metric-val", deal.is_good_deal ? "命中好价" : "未达好价标准")
-    );
-    statusCard.appendChild(
-      node(
-        "span",
-        "trend-metric-sub",
-        deal.is_good_deal ? "现价 ≤ P20 且样本达标" : "详见下方判定原因"
-      )
-    );
+    const comparable = Boolean(state.trend.ranked && deal.badge_eligible !== false);
+    const showGood = comparable && deal.is_good_deal === true;
+    const statusCard = node("div", `trend-metric ${showGood ? "good" : ""}`);
+    if (comparable) {
+      statusCard.appendChild(node("span", "trend-metric-label", `近 ${hours}h 基础价好价判定`));
+      statusCard.appendChild(
+        node("strong", "trend-metric-val", showGood ? "命中好价" : "未达好价标准")
+      );
+      statusCard.appendChild(
+        node(
+          "span",
+          "trend-metric-sub",
+          showGood ? "基础规范价 ≤ P20 且样本达标" : "按基础规范价口径判定，详见下方原因"
+        )
+      );
+    } else {
+      statusCard.appendChild(node("span", "trend-metric-label", `近 ${hours}h 基础价参考`));
+      statusCard.appendChild(node("strong", "trend-metric-val", "不标可比好价"));
+      statusCard.appendChild(
+        node(
+          "span",
+          "trend-metric-sub",
+          state.trend.bucket === "unranked"
+            ? "估价不完整（含未知附加费），仅展示基础价历史"
+            : "参考区条目，仅作历史基础价参考"
+        )
+      );
+    }
     summary.appendChild(statusCard);
 
     const cards = [
       {
-        label: `当前规范价 (${unit})`,
+        label: `当前基础规范价 (${unit})`,
         val: deal.current_price ? formatYuan(deal.current_price) : "无有效现价",
-        sub: deal.current_price ? "已通过实价与有效期校验" : "缺货/过期/非实价不标好价",
+        sub: deal.current_price ? "基础价已通过实价与有效期校验" : "缺货/过期/非实价不标好价",
       },
       {
-        label: `时间加权均价 (${unit})`,
+        label: `时间加权基础均价 (${unit})`,
         val: deal.weighted_mean ? formatYuan(deal.weighted_mean) : "-",
         sub: `有效有货 ${formatDurationSeconds(deal.priced_seconds)}`,
       },
       {
-        label: `时间加权 P20 (${unit})`,
+        label: `时间加权基础 P20 (${unit})`,
         val: deal.p20 ? formatYuan(deal.p20) : "-",
-        sub: "第 20 百分位好价门槛",
+        sub: "第 20 百分位基础价门槛",
       },
       {
         label: "双覆盖率（门槛 ≥ 80%）",
@@ -1272,9 +1347,74 @@
     });
   }
 
+  function trendBindingKey() {
+    return `${state.trend.source}|${state.trend.configHash}|${state.trend.windowHours}`;
+  }
+
+  function clearTrendBody(statusText) {
+    el("trend-summary").replaceChildren();
+    const reasonsBox = el("trend-reasons");
+    reasonsBox.replaceChildren();
+    reasonsBox.classList.add("hidden");
+    el("trend-svg").replaceChildren();
+    el("trend-hover-readout").textContent = statusText || "悬停曲线查看时段详情";
+    const noteEl = el("trend-note");
+    noteEl.textContent = "";
+    noteEl.classList.add("hidden");
+    el("trend-window-range").textContent = "";
+    const tbody = el("trend-tbody");
+    tbody.replaceChildren();
+    const tr = document.createElement("tr");
+    const td = node("td", "empty-cell", statusText || "等待加载...");
+    td.colSpan = 5;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    state.trend.renderedKey = "";
+    state.trend.renderedData = null;
+    state.trend.renderedAt = "";
+  }
+
+  function invalidateTrendLiveState(reasonText) {
+    state.generation.history++;
+    if (!state.trend.open) return;
+    const targetKey = trendBindingKey();
+    if (state.trend.renderedData && state.trend.renderedKey === targetKey) {
+      const priorDeal = state.trend.renderedData.deal || {};
+      const priorReasons = Array.isArray(priorDeal.reasons) ? priorDeal.reasons.slice() : [];
+      if (!priorReasons.includes("missing_current_price")) {
+        priorReasons.push("missing_current_price");
+      }
+      const degraded = {
+        ...state.trend.renderedData,
+        deal: {
+          ...priorDeal,
+          current_price: null,
+          is_good_deal: false,
+          reasons: priorReasons,
+        },
+      };
+      renderTrendSummary(degraded);
+      renderTrendSvg(degraded);
+      renderTrendTable(degraded);
+      const sourceTag = state.trend.source.slice(0, 8);
+      const notice = `历史快照来源 ${sourceTag} / ${state.trend.configHash}（采集于 ${state.trend.renderedAt}）· ${reasonText}，已撤下实时现价与好价判定`;
+      el("trend-subtitle").textContent = notice;
+      const noteEl = el("trend-note");
+      noteEl.textContent = notice;
+      noteEl.classList.remove("hidden");
+      return;
+    }
+    clearTrendBody(reasonText);
+    el("trend-subtitle").textContent = `${state.trend.configHash} · ${reasonText}`;
+  }
+
   async function loadTrend() {
     if (!state.trend.open || !state.trend.source || !state.trend.configHash) return;
+    const targetKey = trendBindingKey();
     const generation = ++state.generation.history;
+    if (state.trend.renderedKey !== targetKey) {
+      clearTrendBody(`正在加载近 ${state.trend.windowHours} 小时数据...`);
+    }
     const params = new URLSearchParams({
       source: state.trend.source,
       config_hash: state.trend.configHash,
@@ -1286,13 +1426,25 @@
     try {
       data = await apiJson(`/api/v1/history?${params.toString()}`);
     } catch (err) {
-      if (generation !== state.generation.history || !state.trend.open) return;
-      el("trend-subtitle").textContent = `加载失败：${err.message}`;
+      if (generation !== state.generation.history || !state.trend.open || targetKey !== trendBindingKey()) {
+        return;
+      }
+      if (state.trend.renderedKey === targetKey && state.trend.renderedData) {
+        invalidateTrendLiveState(`刷新失败：${err.message}`);
+      } else {
+        clearTrendBody(`加载失败：${err.message}`);
+        el("trend-subtitle").textContent = `${state.trend.configHash} · 加载失败：${err.message}`;
+      }
       showToast(`趋势加载失败：${err.message}`, "err");
       return;
     }
-    if (generation !== state.generation.history || !state.trend.open) return;
+    if (generation !== state.generation.history || !state.trend.open || targetKey !== trendBindingKey()) {
+      return;
+    }
 
+    state.trend.renderedKey = targetKey;
+    state.trend.renderedData = data;
+    state.trend.renderedAt = formatDateTime(new Date().toISOString());
     const unit = priceUnitLabel(data.price_unit);
     el("trend-subtitle").textContent = `配置 ${data.config_hash} · 历史口径 ${unit} · 共 ${data.intervals.length} 段归一化区间`;
     renderTrendSummary(data);
@@ -1312,9 +1464,14 @@
     state.trend.configHash = offer.config_hash;
     state.trend.title = offerDisplayTitle(offer);
     state.trend.windowHours = 168;
+    state.trend.ranked = Boolean(offer.ranked === true && offer.evidence_live !== false);
+    state.trend.bucket = offer.bucket || (state.trend.ranked ? "live" : "reference");
 
     el("trend-title").textContent = state.trend.title;
     syncTrendWindowButtons();
+    if (state.trend.renderedKey !== trendBindingKey()) {
+      clearTrendBody("正在加载新配置趋势...");
+    }
     el("trend-modal").classList.remove("hidden");
     loadTrend();
   }
@@ -1322,6 +1479,7 @@
   function closeTrend() {
     state.trend.open = false;
     state.generation.history++;
+    clearTrendBody("悬停曲线查看时段详情");
     el("trend-modal").classList.add("hidden");
   }
 
@@ -1444,6 +1602,7 @@
       setSseState(false, "实时流重连中...");
       state.generation.offers++;
       renderOffers({runtime_minutes: state.runtimeMinutes});
+      invalidateTrendLiveState("实时流断开重连中");
       scheduleReload();
     };
 
@@ -1588,6 +1747,9 @@
         if (!hours) return;
         state.trend.windowHours = hours;
         syncTrendWindowButtons();
+        if (state.trend.renderedKey !== trendBindingKey()) {
+          clearTrendBody(`正在加载近 ${hours} 小时数据...`);
+        }
         loadTrend();
       });
     });
@@ -1602,6 +1764,7 @@
       if (!document.hidden) {
         state.generation.offers++;
         renderOffers({runtime_minutes: state.runtimeMinutes});
+        invalidateTrendLiveState("页面恢复同步中");
         scheduleReload();
       }
     });

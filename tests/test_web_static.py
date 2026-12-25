@@ -1,3 +1,5 @@
+import shutil
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -86,6 +88,7 @@ def test_deal_badges_and_native_svg_trend_contract() -> None:
     assert "/api/v1/history?" in js
     assert "buildDealInline(offer, false)" in js
     assert "buildDealInline(offer, true)" in js
+    assert "badge_eligible" in js
     assert "formatPercent(" in js
     assert "Math.abs(s - prevPricedEnd) <= 1000" in js
     assert "当前窗口暂无有效历史实价（缺测与缺货段绝不填零）" in js
@@ -93,5 +96,385 @@ def test_deal_badges_and_native_svg_trend_contract() -> None:
     assert 'id="ref-toggle-btn"' in html and 'id="ref-body-wrap"' in html
     assert "/static/app.js?v=" in html and "/static/styles.css?v=" in html
     assert "syncRefCollapse()" in js and ".chip[data-minutes]" in js
-    assert 'id="ref-toggle-btn"' in html and 'id="ref-body-wrap"' in html
-    assert "syncRefCollapse()" in js and ".chip[data-minutes]" in js
+
+
+def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconnect() -> None:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    assert "function clearTrendBody(" in js
+    assert "function invalidateTrendLiveState(" in js
+    assert "function trendBindingKey(" in js
+    assert 'invalidateTrendLiveState("实时流断开重连中")' in js
+    assert "function renderRowsBatched(" in js
+    assert "?v=20261225b" in html
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...xs) { xs.forEach((x) => this.set.add(x)); }
+  remove(...xs) { xs.forEach((x) => this.set.delete(x)); }
+  toggle(x, force) {
+    if (force === undefined) {
+      if (this.set.has(x)) this.set.delete(x); else this.set.add(x);
+    } else if (force) this.set.add(x); else this.set.delete(x);
+  }
+  contains(x) { return this.set.has(x); }
+}
+
+class FakeElement {
+  constructor(tag, id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    const svgNs = "http://www.w3.org/2000/svg";
+    const htmlNs = "http://www.w3.org/1999/xhtml";
+    this.namespaceURI = tag === "svg" ? svgNs : htmlNs;
+    this.children = [];
+    this.attrs = {};
+    this.dataset = {};
+    this.classList = new FakeClassList();
+    this.listeners = {};
+    this.textContent = "";
+    this.value = "";
+    this.className = "";
+    this.open = false;
+    this.style = {};
+  }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  closest() { return null; }
+  appendChild(c) { this.children.push(c); return c; }
+  prepend(...cs) { this.children.unshift(...cs); }
+  remove() {}
+  replaceChildren(...cs) { this.children = [...cs]; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, payload = {}) { (this.listeners[ev] || []).forEach((fn) => fn(payload)); }
+}
+
+const ids = [
+  "mode-badge", "sse-badge", "sse-text", "last-updated", "refresh-btn", "toast-bar",
+  "health-grid", "runtime-input", "gpu-filter", "gpu-model-list", "count-filter",
+  "max-cost-filter", "section-filter", "apply-filter-btn", "reset-filter-btn", "kpi-live",
+  "kpi-good-deals", "kpi-lowest", "kpi-unranked", "kpi-reference", "kpi-intents",
+  "live-count-badge", "live-subtitle", "live-tbody", "unranked-section",
+  "unranked-count-badge", "unranked-tbody", "ref-section", "ref-count-badge",
+  "ref-toggle-btn", "ref-body-wrap", "ref-tbody", "notify-status-hint", "intent-form",
+  "intent-gpu", "intent-count", "intent-runtime", "intent-budget", "intent-vram",
+  "intent-error", "intent-list", "clear-events-btn", "event-log", "trend-modal",
+  "trend-title", "trend-subtitle", "trend-windows", "trend-close-btn", "trend-summary",
+  "trend-reasons", "trend-hover-readout", "trend-svg", "trend-note",
+  "trend-window-range", "trend-tbody"
+];
+const elements = Object.fromEntries(
+  ids.map((id) => [id, new FakeElement(id === "trend-svg" ? "svg" : "div", id)])
+);
+elements["runtime-input"].value = "120";
+elements["section-filter"].value = "all";
+elements["trend-modal"].classList.add("hidden");
+
+const docListeners = {};
+const trendChips = [24, 72, 168, 720].map((h) => {
+  const c = new FakeElement("button");
+  c.dataset.hours = String(h);
+  return c;
+});
+const minuteChips = [60, 120].map((m) => {
+  const c = new FakeElement("button");
+  c.dataset.minutes = String(m);
+  return c;
+});
+
+const document = {
+  hidden: false,
+  getElementById: (id) => elements[id] || null,
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === "#trend-windows .chip") return trendChips;
+    if (sel === ".chip[data-minutes]") return minuteChips;
+    return [];
+  },
+  addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+};
+
+let sseInstance = null;
+class FakeEventSource {
+  constructor(url) { this.url = url; this.listeners = {}; sseInstance = this; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  close() {}
+}
+
+let pendingHistoryResolvers = [];
+let historyBehavior = "immediate";
+
+function makeTrendPayload(configHash, price) {
+  return {
+    source: "a".repeat(64),
+    config_hash: configHash,
+    window_start: "2026-12-18T00:00:00Z",
+    window_end: "2026-12-25T00:00:00Z",
+    window_hours: 168,
+    price_unit: "cny_per_hour",
+    deal: {
+      is_good_deal: true,
+      current_price: price,
+      weighted_mean: "2.000000",
+      p20: "1.900000",
+      query_coverage: "0.9500",
+      price_coverage: "0.9500",
+      priced_seconds: 100000,
+      window_hours: 168,
+      reasons: [],
+    },
+    intervals: [
+      {
+        start: "2026-12-24T00:00:00Z",
+        end: "2026-12-25T00:00:00Z",
+        availability: "available",
+        price,
+      },
+    ],
+    truncated: false,
+  };
+}
+
+const sampleOffers = {
+  runtime_minutes: 120,
+  live: [
+    {
+      source: "a".repeat(64), config_hash: "cfg-A", provider: "gpuhome", region: "华东",
+      gpu_model_norm: "RTX 4090", gpu_count: 1, vram_gb: 24, raw_price: "1.80",
+      currency: "CNY", price_basis: "per_gpu", effective_task_cost: "3.60",
+      billed_minutes: 120, access_mode: "PUBLIC", stock_level: "S3", price_level: "P2",
+      availability: "available", available_count: 2, count_unit: "machine",
+      ranked: true, evidence_live: true, reasons: [],
+      fetched_at: "2026-12-25T00:00:00Z", stock_expires_at: "2099-01-01T00:00:00Z",
+      price_expires_at: "2099-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z",
+      deal: {
+        is_good_deal: true, current_price: "1.800000", p20: "1.900000",
+        weighted_mean: "2.000000", query_coverage: "0.95", price_coverage: "0.95",
+        priced_seconds: 100000, reasons: [],
+      },
+    },
+    {
+      source: "a".repeat(64), config_hash: "cfg-B", provider: "aigalaxy", region: "上海",
+      gpu_model_norm: "A100", gpu_count: 1, vram_gb: 40, raw_price: "2.75",
+      currency: "CNY", price_basis: "per_gpu", effective_task_cost: "5.50",
+      billed_minutes: 120, access_mode: "PUBLIC", stock_level: "S3", price_level: "P2",
+      availability: "available", available_count: 3, count_unit: "configuration",
+      ranked: true, evidence_live: true, reasons: [],
+      fetched_at: "2026-12-25T00:00:00Z", stock_expires_at: "2099-01-01T00:00:00Z",
+      price_expires_at: "2099-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z",
+      deal: {
+        is_good_deal: false, current_price: "2.750000", p20: "2.500000",
+        weighted_mean: "2.600000", query_coverage: "0.95", price_coverage: "0.95",
+        priced_seconds: 100000, reasons: ["above_p20"],
+      },
+    },
+  ],
+  unranked: [
+    {
+      source: "a".repeat(64), config_hash: "cfg-U", provider: "matpool", region: "1区",
+      gpu_model_norm: "RTX 4090", gpu_count: 1, vram_gb: 24, raw_price: "1.80",
+      currency: "CNY", price_basis: "per_gpu", effective_task_cost: null,
+      billed_minutes: 120, access_mode: "PUBLIC", stock_level: "S2", price_level: "P2",
+      availability: "available", available_count: null, count_unit: null,
+      ranked: false, evidence_live: true, bucket: "unranked", missing: ["one_off_cost"],
+      reasons: [], fetched_at: "2026-12-25T00:00:00Z",
+      stock_expires_at: "2099-01-01T00:00:00Z", price_expires_at: "2099-01-01T00:00:00Z",
+      expires_at: "2099-01-01T00:00:00Z",
+      deal: {
+        is_good_deal: true, badge_eligible: false, current_price: "1.800000", p20: "1.900000",
+        weighted_mean: "2.000000", query_coverage: "0.95", price_coverage: "0.95",
+        priced_seconds: 100000, reasons: [],
+      },
+    },
+  ],
+  reference: [
+    {
+      source: "a".repeat(64), config_hash: "cfg-R", provider: "xiangongyun", region: "北京",
+      gpu_model_norm: "RTX 4090", gpu_count: 1, vram_gb: 24, raw_price: "1.80",
+      currency: "CNY", price_basis: "per_gpu", effective_task_cost: "3.60",
+      billed_minutes: 120, access_mode: "PUBLIC", stock_level: "S2", price_level: "P2",
+      availability: "unavailable", available_count: null, count_unit: null,
+      ranked: false, evidence_live: false, bucket: "reference", reasons: ["availability"],
+      fetched_at: "2026-12-25T00:00:00Z",
+      stock_expires_at: "2099-01-01T00:00:00Z", price_expires_at: "2099-01-01T00:00:00Z",
+      expires_at: "2099-01-01T00:00:00Z",
+      deal: {
+        is_good_deal: true, badge_eligible: false, current_price: null, p20: "1.900000",
+        weighted_mean: "2.000000", query_coverage: "0.95", price_coverage: "0.95",
+        priced_seconds: 100000, reasons: ["missing_current_price"],
+      },
+    },
+  ],
+};
+
+async function fetch(url) {
+  if (url.startsWith("/api/v1/health")) {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        mode: "watch", mock: false, providers: [],
+        notifications: {
+          desktop: { enabled: true, reason: "ok" },
+          wechat: { enabled: true, reason: "ok" },
+        },
+      }),
+    };
+  }
+  if (url.startsWith("/api/v1/offers")) {
+    return { ok: true, status: 200, json: async () => sampleOffers };
+  }
+  if (url.startsWith("/api/v1/intents")) {
+    return { ok: true, status: 200, json: async () => [] };
+  }
+  if (url.startsWith("/api/v1/history")) {
+    const q = new URLSearchParams(url.split("?")[1]);
+    const cfg = q.get("config_hash");
+    if (historyBehavior === "fail_B" && cfg === "cfg-B") {
+      return { ok: false, status: 500, json: async () => ({ detail: "boom" }) };
+    }
+    if (historyBehavior === "defer") {
+      return await new Promise((resolve) => pendingHistoryResolvers.push({ cfg, resolve }));
+    }
+    const p = cfg === "cfg-A" ? "1.800000" : "2.750000";
+    return { ok: true, status: 200, json: async () => makeTrendPayload(cfg, p) };
+  }
+  throw new Error("Unexpected URL: " + url);
+}
+
+const sandbox = {
+  document,
+  window: { setTimeout, clearTimeout },
+  setTimeout, clearTimeout,
+  EventSource: FakeEventSource,
+  fetch, URL, URLSearchParams, Date, Math, Number, String, Array, Object,
+  Set, Map, JSON, Error, Promise, encodeURIComponent,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+
+function findTrendButtons(root, out = []) {
+  if (!root || !root.children) return out;
+  if (root.tagName === "BUTTON" && root.textContent === "价格趋势") out.push(root);
+  for (const c of root.children) findTrendButtons(c, out);
+  return out;
+}
+
+function collectText(root, out = []) {
+  if (!root) return out;
+  if (root.textContent) out.push(root.textContent);
+  for (const c of root.children || []) collectText(c, out);
+  return out;
+}
+
+(async () => {
+  await docListeners["DOMContentLoaded"][0]();
+  await new Promise((r) => setTimeout(r, 20));
+  const btns = findTrendButtons(elements["live-tbody"]);
+  if (btns.length !== 2) {
+    const toasts = elements["toast-bar"].children.map((t) =>
+      t.children.map((c) => c.textContent).join(" ")
+    );
+    throw new Error("Expected 2 trend buttons, got " + btns.length + " " + JSON.stringify(toasts));
+  }
+
+  // P1-02: Only ranked+live shows good-deal badge and counts in KPI; unranked & reference do not
+  if (elements["kpi-good-deals"].textContent !== "1") {
+    throw new Error("KPI good deals should be 1, got " + elements["kpi-good-deals"].textContent);
+  }
+  const liveText = collectText(elements["live-tbody"]).join("|");
+  const unrankedText = collectText(elements["unranked-tbody"]).join("|");
+  const refText = collectText(elements["ref-tbody"]).join("|");
+  if (!liveText.includes("近 7 天好价")) throw new Error("Live good deal badge missing");
+  if (unrankedText.includes("近 7 天好价")) throw new Error("Unranked must not show good badge");
+  if (refText.includes("近 7 天好价")) throw new Error("Reference must not show good badge");
+
+  // P1-02 modal: opening trend from unranked must NOT highlight .good and must explain base price
+  const unrankedBtns = findTrendButtons(elements["unranked-tbody"]);
+  if (unrankedBtns.length !== 1) throw new Error("Expected 1 unranked trend button");
+  unrankedBtns[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (elements["trend-summary"].children[0].className.includes("good")) {
+    throw new Error("Unranked trend modal must not highlight good deal");
+  }
+  const unrankedModalText = collectText(elements["trend-summary"]).join("|");
+  if (!unrankedModalText.includes("不标可比好价") || !unrankedModalText.includes("基础价")) {
+    throw new Error("Unranked modal missing base-price disclaimer: " + unrankedModalText);
+  }
+  elements["trend-close-btn"].dispatch("click");
+
+  // 1. Open A -> renders SVG & good deal
+  btns[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (elements["trend-svg"].children.length === 0) throw new Error("A did not render SVG");
+  if (!elements["trend-summary"].children[0].className.includes("good")) {
+    throw new Error("A missing good class");
+  }
+
+  // 2. Close A, open B while B fails -> SVG & summary MUST be empty under B title
+  elements["trend-close-btn"].dispatch("click");
+  if (elements["trend-svg"].children.length !== 0) throw new Error("Close did not clear SVG");
+  historyBehavior = "fail_B";
+  btns[1].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (!elements["trend-title"].textContent.includes("A100")) throw new Error("Title not B");
+  if (elements["trend-svg"].children.length !== 0) throw new Error("Stale A SVG leaked");
+  if (elements["trend-summary"].children.length !== 0) throw new Error("Stale A summary leaked");
+  if (!elements["trend-subtitle"].textContent.includes("加载失败")) {
+    throw new Error("Missing error subtitle");
+  }
+
+  // 3. Open A cleanly, then SSE disconnect -> withdraws current price & good deal
+  historyBehavior = "immediate";
+  btns[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  sseInstance.onerror();
+  if (elements["trend-summary"].children[0].className.includes("good")) {
+    throw new Error("Good deal not withdrawn on SSE error");
+  }
+  if (!elements["trend-subtitle"].textContent.includes("已撤下实时现价与好价判定")) {
+    throw new Error("Missing disconnect notice");
+  }
+  if (!elements["trend-subtitle"].textContent.includes("cfg-A")) {
+    throw new Error("Missing source/config label");
+  }
+
+  // 4. Out-of-order response (A after B opened) & response after close must be ignored
+  historyBehavior = "defer";
+  pendingHistoryResolvers = [];
+  btns[0].dispatch("click");
+  btns[1].dispatch("click");
+  if (pendingHistoryResolvers.length !== 2) throw new Error("Expected 2 deferred requests");
+  pendingHistoryResolvers[0].resolve({
+    ok: true, status: 200, json: async () => makeTrendPayload("cfg-A", "1.800000"),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  if (elements["trend-svg"].children.length !== 0) throw new Error("Out-of-order A rendered");
+  elements["trend-close-btn"].dispatch("click");
+  pendingHistoryResolvers[1].resolve({
+    ok: true, status: 200, json: async () => makeTrendPayload("cfg-B", "2.750000"),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  if (elements["trend-svg"].children.length !== 0) throw new Error("Post-close B rendered");
+
+  process.stdout.write("DOM_OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(  # noqa: S603
+        [node, "-e", harness, str(STATIC_DIR / "app.js")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    assert proc.stdout.strip() == "DOM_OK"

@@ -95,8 +95,9 @@ def test_parse_xiangongyun_enforces_max_and_dc_availability() -> None:
     assert sold_max0.availability == Availability.UNAVAILABLE
     assert not evaluate_evidence(sold_max0, now=NOW).is_live
 
-    # empty data_center MUST be treated as unavailable
-    assert sold_empty_dc.availability == Availability.UNAVAILABLE
+    # empty data_center with max > 0 MUST NOT be live (datacenter unknown, distinct from max==0)
+    assert sold_empty_dc.availability == Availability.UNKNOWN
+    assert sold_empty_dc.stock_level == StockLevel.S1
     assert not evaluate_evidence(sold_empty_dc, now=NOW).is_live
 
 
@@ -188,3 +189,181 @@ async def test_xiangongyun_rejects_redirect_corrupt_price_and_bad_query() -> Non
         ):
             with pytest.raises(AdapterError):
                 await adapter.fetch_offers(bad_query)
+
+
+def test_p1_07_min_cards_and_zero_price_separated_from_stock() -> None:
+    payload: dict[str, object] = {
+        "code": 200,
+        "data": [
+            # Top-level min=2 -> single-card unconfirmed/downgraded
+            {
+                "name": "RTX 4090",
+                "gpu_model": "RTX 4090",
+                "gpu_memory": 24,
+                "price_per_hour": 199000000,
+                "min": 2,
+                "max": 4,
+                "data_center": [{"id": 1, "name": "浙江一区", "min": 2}],
+            },
+            # Missing min when max=4 -> single-card unconfirmed/downgraded
+            {
+                "name": "RTX 4090",
+                "gpu_model": "RTX 4090",
+                "gpu_memory": 24,
+                "price_per_hour": 199000000,
+                "max": 4,
+                "data_center": [{"id": 2, "name": "北京一区"}],
+            },
+            # Mixed DC min limits under top-level min=1
+            {
+                "name": "RTX 4090",
+                "gpu_model": "RTX 4090",
+                "gpu_memory": 24,
+                "price_per_hour": 199000000,
+                "min": 1,
+                "max": 4,
+                "data_center": [
+                    {"id": 3, "name": "可单卡区", "min": 1},
+                    {"id": 4, "name": "仅多卡区", "min": 2},
+                ],
+            },
+            # Zero price with max=4, min=1 -> AVAILABLE stock with unknown price (not UNAVAILABLE!)
+            {
+                "name": "RTX 4090",
+                "gpu_model": "RTX 4090",
+                "gpu_memory": 24,
+                "price_per_hour": 0,
+                "min": 1,
+                "max": 4,
+                "data_center": [{"id": 5, "name": "零价有货区", "min": 1}],
+            },
+        ],
+    }
+    offers = parse_xiangongyun_machines(payload, fetched_at=NOW)
+    assert len(offers) == 5
+    min2, missing_min_max4, dc_min1, dc_min2, zero_price = offers
+
+    assert not evaluate_evidence(min2, now=NOW).is_live
+    assert min2.stock_level == StockLevel.S1 and min2.availability == Availability.UNKNOWN
+
+    assert not evaluate_evidence(missing_min_max4, now=NOW).is_live
+    assert missing_min_max4.stock_level == StockLevel.S1
+
+    assert evaluate_evidence(dc_min1, now=NOW).is_live
+    assert not evaluate_evidence(dc_min2, now=NOW).is_live
+    assert dc_min2.stock_level == StockLevel.S1
+
+    assert zero_price.availability == Availability.AVAILABLE
+    assert zero_price.stock_level == StockLevel.S2
+    assert zero_price.raw_price is None
+    assert zero_price.price_level == PriceLevel.P0
+    ev_zero = evaluate_evidence(zero_price, now=NOW)
+    assert not ev_zero.is_live and "price" in ev_zero.reasons
+
+
+def test_p1_06_xiangongyun_empty_dc_global_vs_unknown_and_restock_continuity() -> None:
+    def _payload(max_cards: int, dcs: list[dict[str, object]]) -> dict[str, object]:
+        return {
+            "code": 200,
+            "data": [
+                {
+                    "name": "RTX 4090 D",
+                    "gpu_model": "NVIDIA GeForce RTX 4090 D",
+                    "gpu_memory": 24,
+                    "cpu_core": 14,
+                    "memory": 120,
+                    "system_disk": 100,
+                    "data_disk": 100,
+                    "price_per_hour": 199000000,
+                    "min": 1,
+                    "max": max_cards,
+                    "data_center": dcs,
+                }
+            ],
+        }
+
+    before = parse_xiangongyun_machines(
+        _payload(4, [{"id": 1, "name": "浙江一区", "min": 1}]), fetched_at=NOW
+    )[0]
+    global_out = parse_xiangongyun_machines(_payload(0, []), fetched_at=NOW)[0]
+    unknown_dc = parse_xiangongyun_machines(_payload(2, []), fetched_at=NOW)[0]
+    restocked = parse_xiangongyun_machines(
+        _payload(4, [{"id": 1, "name": "浙江一区(更名)", "min": 1}]), fetched_at=NOW
+    )[0]
+
+    assert before.config_hash.startswith("xiangongyun-v2:")
+    assert global_out.availability == Availability.UNAVAILABLE and global_out.zone == "global"
+    assert (
+        unknown_dc.availability == Availability.UNKNOWN and unknown_dc.stock_level == StockLevel.S1
+    )
+    assert global_out.config_hash != before.config_hash
+    assert unknown_dc.config_hash != global_out.config_hash
+    # Restocking same dc_id resumes the exact per-DC history key
+    assert restocked.config_hash == before.config_hash
+
+
+@pytest.mark.asyncio
+async def test_p1_08_xiangongyun_strips_cookies_per_hop_without_clearing_shared_jar() -> None:
+    seen_public_headers: list[dict[str, str]] = []
+    hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal hits
+        url = str(request.url)
+        if url == "https://private.example/ping":
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "priv=keep; Path=/"},
+                json={"cookie": request.headers.get("cookie", "")},
+            )
+        seen_public_headers.append({k.lower(): v for k, v in request.headers.items()})
+        hits += 1
+        if hits == 1:
+            return httpx.Response(
+                307,
+                headers={
+                    "Location": XIANGONGYUN_LIST_URL,
+                    "Set-Cookie": "sid=redir; Path=/",
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"Set-Cookie": "sid=list; Path=/"},
+            json=SAMPLE_RESPONSE,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await client.get("https://private.example/ping")
+        adapter = XiangongyunAdapter(client, clock=lambda: NOW)
+        await adapter.fetch_offers(default_xiangongyun_query())
+        await adapter.fetch_offers(default_xiangongyun_query())
+        priv_resp = await client.get("https://private.example/ping")
+        assert "priv=keep" in priv_resp.json()["cookie"]
+
+    assert len(seen_public_headers) == 3
+    for hdrs in seen_public_headers:
+        assert "cookie" not in hdrs and "authorization" not in hdrs
+
+
+@pytest.mark.asyncio
+async def test_p1_10_xiangongyun_enforces_depth_label_and_expansion_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deep_json = "[" * 40 + "]" * 40
+
+    def deep_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=deep_json)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(deep_handler)) as client:
+        adapter = XiangongyunAdapter(client, clock=lambda: NOW)
+        with pytest.raises(AdapterError) as exc:
+            await adapter.fetch_offers(default_xiangongyun_query())
+        assert exc.value.status_code == 200
+
+    import gpu_radar.adapters.xiangongyun as xgy_mod
+
+    monkeypatch.setattr(xgy_mod, "MAX_OFFERS", 3)
+    assert len(parse_xiangongyun_machines(SAMPLE_RESPONSE, fetched_at=NOW)) == 3
+    monkeypatch.setattr(xgy_mod, "MAX_OFFERS", 2)
+    with pytest.raises(AdapterError):
+        parse_xiangongyun_machines(SAMPLE_RESPONSE, fetched_at=NOW)

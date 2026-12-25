@@ -45,7 +45,13 @@ AIGALAXY_OPTIONS_CACHE_TTL_SECONDS: Final[int] = 1800
 AIGALAXY_DISK_NOTE: Final[str] = "含基础系统盘与32M带宽，新增数据盘与超额带宽另计"
 
 MAX_JSON_BYTES: Final[int] = 4 * 1024 * 1024
+MAX_JSON_DEPTH: Final[int] = 32
+MAX_LABEL_LEN: Final[int] = 128
+MAX_GPU_COUNT: Final[int] = 1024
+MAX_DISTRICTS: Final[int] = 256
 MAX_GPU_TYPES: Final[int] = 256
+MAX_CARD_TIERS_PER_GPU: Final[int] = 32
+MAX_OFFERS: Final[int] = 2048
 _ALLOWED_HOSTS: Final[frozenset[str]] = frozenset(
     {"gpu.ai-galaxy.com", "gpu.ai-galaxy.com:443", "gpu.ai-galaxy.cn", "gpu.ai-galaxy.cn:443"}
 )
@@ -124,11 +130,37 @@ def _as_list(value: object) -> list[object] | None:
     return list(value)  # pyright: ignore[reportUnknownArgumentType]
 
 
-def _as_str(value: object) -> str | None:
+def _as_str(value: object, *, max_len: int = MAX_LABEL_LEN) -> str | None:
     if isinstance(value, str):
         stripped = value.strip()
-        return stripped if stripped else None
+        if not stripped or len(stripped) > max_len:
+            return None
+        return stripped
     return None
+
+
+def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Reject deeply nested JSON before parsing (O(n), zero recursion)."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeded")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
 
 
 def _as_exact_int(value: object) -> int | None:
@@ -171,7 +203,7 @@ def parse_aigalaxy_districts(
     if data is None:
         raise AdapterError(status_code=status_code)
     items = _as_list(data.get("district_selector"))
-    if items is None:
+    if items is None or len(items) > MAX_DISTRICTS:
         raise AdapterError(status_code=status_code)
     mapping: dict[str, str] = {}
     for entry in items:
@@ -186,9 +218,10 @@ def parse_aigalaxy_districts(
     return mapping
 
 
-def _build_digest(*, district_key: str, raw_gpu: str, gpu_count: int) -> str:
+def _build_digest(*, raw_gpu: str, gpu_count: int, vram_gb: int | None) -> str:
+    """Stable per-configuration history key (excludes fluctuating ValidDistricts set)."""
     encoded = json.dumps(
-        {"district": district_key, "gpu": raw_gpu, "gpu_count": gpu_count},
+        {"gpu": raw_gpu, "gpu_count": gpu_count, "vram_gb": vram_gb},
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -227,7 +260,6 @@ def parse_aigalaxy_offers(
     configs_map = _as_dict(price_data.get("gpuConfigsMap"))
     fallback_price_map = _as_dict(price_data.get("price")) or {}
     fallback_mem_map = _as_dict(price_data.get("gpuMemMap")) or {}
-    all_districts_raw = _as_list(sel_data.get("all_districts")) or []
 
     if (
         all_gputypes is None
@@ -237,7 +269,6 @@ def parse_aigalaxy_offers(
     ):
         raise AdapterError(status_code=status_code)
 
-    default_districts = [d for d in (_as_str(x) for x in all_districts_raw) if d is not None]
     expires_at = fetched_at + timedelta(seconds=ttl_seconds)
     offers: list[GPUOffer] = []
 
@@ -253,7 +284,7 @@ def parse_aigalaxy_offers(
             raise AdapterError(status_code=status_code)
 
         valid_cards_raw = _as_dict(res_entry.get("ValidCards"))
-        if valid_cards_raw is None:
+        if valid_cards_raw is None or len(valid_cards_raw) > MAX_CARD_TIERS_PER_GPU:
             raise AdapterError(status_code=status_code)
 
         card_counts: dict[int, int] = {}
@@ -262,19 +293,33 @@ def parse_aigalaxy_offers(
                 raise AdapterError(status_code=status_code)
             gpu_num = int(k)
             cnt = _as_exact_int(v)
-            if gpu_num <= 0 or cnt is None or cnt < 0:
+            if gpu_num <= 0 or gpu_num > MAX_GPU_COUNT or cnt is None or cnt < 0:
                 raise AdapterError(status_code=status_code)
             card_counts[gpu_num] = cnt
 
-        raw_valid_districts = _as_list(res_entry.get("ValidDistricts"))
-        dist_codes = (
-            [d for d in (_as_str(x) for x in raw_valid_districts) if d is not None]
-            if raw_valid_districts is not None
-            else []
-        ) or default_districts
-        district_key = ",".join(sorted(set(dist_codes))) if dist_codes else "default"
-        region_names = [districts.get(code, code) for code in dist_codes]
-        region = "/".join(dict.fromkeys(region_names)) if region_names else "默认区"
+        raw_valid_districts_obj = res_entry.get("ValidDistricts")
+        if raw_valid_districts_obj is None:
+            valid_dist_codes: list[str] = []
+        else:
+            raw_valid_districts = _as_list(raw_valid_districts_obj)
+            if raw_valid_districts is None or len(raw_valid_districts) > MAX_DISTRICTS:
+                raise AdapterError(status_code=status_code)
+            valid_dist_codes = [
+                d for d in (_as_str(x) for x in raw_valid_districts) if d is not None
+            ]
+
+        raw_valid_hosts_obj = res_entry.get("ValidHosts")
+        valid_hosts_explicit_empty = False
+        if raw_valid_hosts_obj is not None:
+            raw_valid_hosts = _as_list(raw_valid_hosts_obj)
+            if raw_valid_hosts is None:
+                raise AdapterError(status_code=status_code)
+            valid_hosts_explicit_empty = len(raw_valid_hosts) == 0
+
+        has_confirmed_district = len(valid_dist_codes) > 0
+        district_key = ",".join(sorted(set(valid_dist_codes))) if has_confirmed_district else None
+        region_names = [districts.get(code, code) for code in valid_dist_codes]
+        region = "/".join(dict.fromkeys(region_names)) if region_names else "区域未确认"
 
         cfg = _as_dict(configs_map.get(raw_gpu))
         hourly_raw = (
@@ -300,39 +345,78 @@ def parse_aigalaxy_offers(
         if not gpu_model_norm:
             raise AdapterError(status_code=status_code)
 
-        # Always emit 1-GPU baseline; also emit any multi-GPU count currently in stock.
-        counts_to_emit = sorted({1, *(n for n, c in card_counts.items() if c > 0)})
+        # Keep every explicitly listed card tier (including explicit 0 for out-of-stock history),
+        # plus 1-GPU baseline (marked UNKNOWN if "1" key is absent rather than fabricated as 0).
+        counts_to_emit = sorted({1, *card_counts.keys()})
+        if len(offers) + len(counts_to_emit) > MAX_OFFERS:
+            raise AdapterError(status_code=status_code)
         for gpu_count in counts_to_emit:
-            avail_count = card_counts.get(gpu_count, 0)
-            availability = Availability.AVAILABLE if avail_count > 0 else Availability.UNAVAILABLE
             total_hourly = hourly_raw * Decimal(gpu_count)
             try:
                 micro(total_hourly)
             except ValueError:
                 raise AdapterError(status_code=status_code) from None
 
+            if gpu_count not in card_counts:
+                stock_level = StockLevel.S1
+                availability = Availability.UNKNOWN
+                avail_count: int | None = None
+                count_unit = None
+                same_host: bool | None = None if gpu_count > 1 else True
+                offer_region = region
+                offer_zone = district_key
+            else:
+                raw_cnt = card_counts[gpu_count]
+                if raw_cnt == 0:
+                    stock_level = StockLevel.S3
+                    availability = Availability.UNAVAILABLE
+                    avail_count = 0
+                    count_unit = "configuration"
+                    same_host = True
+                    offer_region = region if has_confirmed_district else "全网无可用区"
+                    offer_zone = district_key
+                elif not has_confirmed_district:
+                    # Positive ValidCards without any ValidDistricts: never borrow all_districts
+                    # to assert live regional stock or multi-GPU same-host placement.
+                    stock_level = StockLevel.S1
+                    availability = Availability.UNKNOWN
+                    avail_count = None
+                    count_unit = None
+                    same_host = None if gpu_count > 1 else True
+                    offer_region = "区域未确认"
+                    offer_zone = None
+                else:
+                    stock_level = StockLevel.S3
+                    availability = Availability.AVAILABLE
+                    avail_count = raw_cnt
+                    count_unit = "configuration"
+                    # Explicit empty ValidHosts contradicts multi-GPU same-host confirmation.
+                    same_host = None if (gpu_count > 1 and valid_hosts_explicit_empty) else True
+                    offer_region = region
+                    offer_zone = district_key
+
             digest = _build_digest(
-                district_key=district_key,
                 raw_gpu=raw_gpu,
                 gpu_count=gpu_count,
+                vram_gb=vram_gb,
             )
             try:
                 offer = GPUOffer(
                     provider=AIGALAXY_PROVIDER,
                     product=AIGALAXY_PRODUCT,
                     account_id=None,
-                    region=region,
-                    zone=district_key,
+                    region=offer_region,
+                    zone=offer_zone,
                     offer_id=f"aigalaxy:{digest}",
                     machine_id=None,
-                    config_hash=f"aigalaxy-kvm-v1:{digest}",
+                    config_hash=f"aigalaxy-kvm-v2:{digest}",
                     access_mode=AccessMode.PUBLIC,
-                    stock_level=StockLevel.S3,
+                    stock_level=stock_level,
                     price_level=PriceLevel.P2,
                     availability=availability,
                     available_count=avail_count,
-                    count_unit="configuration",
-                    same_host=True,
+                    count_unit=count_unit,
+                    same_host=same_host,
                     gpu_model_norm=gpu_model_norm,
                     vram_gb=vram_gb,
                     gpu_count=gpu_count,
@@ -393,7 +477,7 @@ class AigalaxyAdapter(ReadOnlyAdapter):
             if not _allowed_url(url):
                 raise AdapterError(status_code=200)
             try:
-                async with self._client.stream(
+                request = self._client.build_request(
                     "POST",
                     url,
                     data={},
@@ -402,8 +486,12 @@ class AigalaxyAdapter(ReadOnlyAdapter):
                         "Accept-Language": "zh-CN,zh;q=0.9",
                         "User-Agent": "gpu-radar/0.2",
                     },
-                    follow_redirects=False,
-                ) as response:
+                )
+                # Strip any jar-attached cookies or auth per hop without mutating shared jar.
+                request.headers.pop("cookie", None)
+                request.headers.pop("authorization", None)
+                response = await self._client.send(request, stream=True, follow_redirects=False)
+                try:
                     if response.is_redirect:
                         location = response.headers.get("location")
                         if hop == 3 or not location:
@@ -417,16 +505,30 @@ class AigalaxyAdapter(ReadOnlyAdapter):
                                 response.headers.get("Retry-After"), self._clock()
                             ),
                         )
+                    content_len = response.headers.get("content-length", "").strip()
+                    if (
+                        content_len.isascii()
+                        and content_len.isdigit()
+                        and int(content_len) > MAX_JSON_BYTES
+                    ):
+                        raise AdapterError(status_code=200)
                     data = bytearray()
                     async for chunk in response.aiter_bytes(65536):
-                        if len(data) + len(chunk) > MAX_JSON_BYTES:
+                        if (
+                            len(data) + len(chunk) > MAX_JSON_BYTES
+                            or response.num_bytes_downloaded > MAX_JSON_BYTES
+                        ):
                             raise AdapterError(status_code=200)
                         data.extend(chunk)
-                    parsed: object = json.loads(data.decode("utf-8"), parse_float=Decimal)
+                    text = data.decode("utf-8")
+                    _check_json_depth(text)
+                    parsed: object = json.loads(text, parse_float=Decimal)
                     doc = _as_dict(parsed)
                     if doc is None:
                         raise AdapterError(status_code=200)
                     return doc
+                finally:
+                    await response.aclose()
             except httpx.HTTPError:
                 raise AdapterError(status_code=None) from None
             except (UnicodeError, ValueError, RecursionError, ArithmeticError):

@@ -65,13 +65,20 @@ def invalidate_history(health_key: str, now: datetime) -> tuple[Statement, ...]:
     return (
         (
             "DELETE FROM price_intervals WHERE source IN "
-            "(SELECT source FROM snapshots WHERE health_key=?) AND starts_at>=?",
-            (health_key, boundary),
+            "(SELECT source FROM snapshots LEFT JOIN source_observations USING(source) "
+            "WHERE health_key=? AND COALESCE(observed_at,'')<=?) AND starts_at>=?",
+            (health_key, boundary, boundary),
         ),
         (
             "UPDATE price_intervals SET ends_at=? WHERE source IN "
-            "(SELECT source FROM snapshots WHERE health_key=?) AND ends_at>?",
-            (boundary, health_key, boundary),
+            "(SELECT source FROM snapshots LEFT JOIN source_observations USING(source) "
+            "WHERE health_key=? AND COALESCE(observed_at,'')<=?) AND ends_at>?",
+            (boundary, health_key, boundary, boundary),
+        ),
+        (
+            "UPDATE source_observations SET observed_at=? WHERE observed_at<? "
+            "AND source IN (SELECT source FROM snapshots WHERE health_key=?)",
+            (boundary, boundary, health_key),
         ),
     )
 
@@ -136,12 +143,10 @@ def _history_sql(
                 ),
             )
         )
-    for config, offer in representative_offers(offers).items():
-        future = observed_at is not None and offer.fetched_at > observed_at
-        start = stamp(
-            min(offer.fetched_at, observed_at) if observed_at is not None else offer.fetched_at
-        )
-        parts = () if future else quote_intervals(offer)
+    for offer in offers:
+        config = offer.config_hash
+        start = stamp(offer.fetched_at)
+        parts = quote_intervals(offer)
         if not parts:
             actions.extend(
                 (
@@ -158,6 +163,23 @@ def _history_sql(
                 )
             )
             continue
+        # Equal numeric prices in different units are still distinct runs.
+        actions.append(
+            (
+                "DELETE FROM price_intervals WHERE source=? AND config_hash=? "
+                "AND starts_at=? AND EXISTS (SELECT 1 FROM price_series "
+                "WHERE source=? AND config_hash=? AND price_unit!=?)",
+                (source, config, start, source, config, price_unit(offer)),
+            )
+        )
+        actions.append(
+            (
+                "UPDATE price_intervals SET ends_at=? WHERE source=? AND config_hash=? "
+                "AND starts_at<? AND ends_at>? AND EXISTS (SELECT 1 FROM price_series "
+                "WHERE source=? AND config_hash=? AND price_unit!=?)",
+                (start, source, config, start, start, source, config, price_unit(offer)),
+            )
+        )
         actions.append(
             (
                 "INSERT INTO price_series(source,config_hash,price_unit) VALUES(?,?,?) "
@@ -299,6 +321,25 @@ class Writer:
             self.pragmas[name] = rows[0][0]
         script = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         await db.executescript("BEGIN IMMEDIATE;\n" + script + "\nCOMMIT;")
+        # Legacy snapshots have no observation watermark. Infer it from actual
+        # samples, never from a projected TTL or a future unpriced interval.
+        legacy = await db.execute_fetchall(
+            "SELECT s.source,json_extract(o.payload,'$.fetched_at'),"
+            "json_extract(h.payload,'$.last_success_at') FROM snapshots s "
+            "LEFT JOIN offers o USING(source) LEFT JOIN provider_health h USING(health_key) "
+            "LEFT JOIN source_observations t USING(source) WHERE t.observed_at IS NULL"
+        )
+        latest: dict[str, datetime] = {}
+        for source, fetched, success in legacy:
+            for value in (fetched, success):
+                if value:
+                    at = datetime.fromisoformat(value)
+                    latest[source] = max(at, latest.get(source, at))
+        if latest:
+            await db.executemany(
+                "INSERT OR IGNORE INTO source_observations VALUES(?,?)",
+                [(source, stamp(at)) for source, at in latest.items()],
+            )
 
     async def _run(self, ready: asyncio.Future[None]) -> None:
         try:
@@ -368,13 +409,26 @@ class Writer:
         extra: tuple[Statement, ...] = (),
         observed_at: datetime | None = None,
     ) -> bool:
+        offers = tuple(representative_offers(offers).values())
+        observation = observed_at or max((o.fetched_at for o in offers), default=None)
+        watermark = stamp(observation) if observation is not None else None
+        earliest = min((stamp(o.fetched_at) for o in offers), default=watermark)
+        if observation and any(o.fetched_at > observation for o in offers):
+            return False
         results = await self.transaction(
             (
-                "INSERT INTO snapshots(source,version,health_key) VALUES(?,?,?) "
+                "INSERT INTO snapshots(source,version,health_key) SELECT ?,?,? "
+                "WHERE NOT EXISTS (SELECT 1 FROM source_observations "
+                "WHERE source=? AND observed_at>?) "
                 "ON CONFLICT(source) DO UPDATE SET version=excluded.version,valid=1,"
                 "health_key=excluded.health_key WHERE excluded.version>snapshots.version "
                 "RETURNING version",
-                (source, version, health_key),
+                (source, version, health_key, source, earliest),
+            ),
+            (
+                "INSERT INTO source_observations SELECT ?,? WHERE ? IS NOT NULL "
+                "ON CONFLICT(source) DO UPDATE SET observed_at=excluded.observed_at",
+                (source, watermark, watermark),
             ),
             ("DELETE FROM offers WHERE source=?", (source,)),
             *(
@@ -433,7 +487,21 @@ class Writer:
                 )
             )
         results = await self._submit(tuple(statements), write=False, guarded=False)
-        market = MarketWindow([(r[0], r[1], bool(r[2]), unpack(r[3])) for r in results[0]], {}, {})
+        # Existing databases may still contain duplicate positions from older snapshots.
+        by_source: dict[str, list[GPUOffer]] = {}
+        snapshots: dict[str, tuple[int, bool]] = {}
+        for source, version, valid, payload in results[0]:
+            by_source.setdefault(source, []).append(unpack(payload))
+            snapshots[source] = version, bool(valid)
+        market = MarketWindow(
+            [
+                (source, *snapshots[source], offer)
+                for source, group in by_source.items()
+                for offer in representative_offers(group).values()
+            ],
+            {},
+            {},
+        )
         if since is not None:
             for source, config, unit, start, end, state, amount in results[1]:
                 key = (source, config)
@@ -547,6 +615,7 @@ class Writer:
             (
                 "DELETE FROM events WHERE created_at<? "
                 "AND event_id NOT IN (SELECT event_id FROM matches) "
+                "AND event_id NOT IN (SELECT event_id FROM active_hit_receipts) "
                 "AND event_id NOT IN ("
                 "SELECT event_id FROM notifications "
                 "WHERE status IN ('pending','waiting','sending','unknown')"
@@ -557,6 +626,7 @@ class Writer:
                 "DELETE FROM events WHERE seq IN ("
                 "SELECT seq FROM events "
                 "WHERE event_id NOT IN (SELECT event_id FROM matches) "
+                "AND event_id NOT IN (SELECT event_id FROM active_hit_receipts) "
                 "AND event_id NOT IN ("
                 "SELECT event_id FROM notifications "
                 "WHERE status IN ('pending','waiting','sending','unknown')"
@@ -567,7 +637,8 @@ class Writer:
             (
                 "DELETE FROM notifications WHERE due<? "
                 "AND status IN ('sent','void','skipped','failed','error') "
-                "AND event_id NOT IN (SELECT event_id FROM matches)",
+                "AND event_id NOT IN (SELECT event_id FROM matches) "
+                "AND event_id NOT IN (SELECT event_id FROM active_hit_receipts)",
                 (cutoff,),
             ),
             ("DELETE FROM channel_limits WHERE day<?", (cutoff_day,)),

@@ -268,6 +268,47 @@ async def test_evidence_isolation_units_and_independent_expiry(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+async def test_badge_eligibility_is_separate_from_base_price(tmp_path: Path) -> None:
+    source = Source(
+        quote(key="live"),
+        quote(key="unranked", extra_costs={}),
+        quote(key="reference", availability="unavailable"),
+    )
+    app = create_app(Settings(data_dir=tmp_path), adapters={MOCK_QUERY: source}, clock=source.clock)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client,
+    ):
+        runtime: Runtime = app.state.runtime
+        buckets = ("live", "unranked", "reference")
+        for key in buckets:
+            await runtime.db.transaction(
+                interval(key, NOW - 168 * H, NOW - 84 * H, 3_000_000),
+                interval(key, NOW - 84 * H, NOW, 2_000_000),
+            )
+        data = (await client.get("offers")).json()
+        for key in buckets:
+            (row,) = data[key]
+            assert row["config_hash"] == key and row["ranked"] is (key == "live")
+            trend = (await client.get("history", params={**KEY, "config_hash": key})).json()
+            expected = {
+                "price_scope": "base_price",
+                "price_unit": "cny_per_hour",
+                "weighted_mean": "2.500000",
+                "p20": "2.000000",
+                "current_price": None if key == "reference" else "2.000000",
+                "query_coverage": "1.0000",
+                "price_coverage": "1.0000",
+                "priced_seconds": 604800,
+                "window_hours": 168,
+                "reasons": ["missing_current_price"] if key == "reference" else [],
+                "is_good_deal": key != "reference",
+            }
+            assert trend["deal"] == expected
+            assert row["deal"] == {**expected, "badge_eligible": key == "live"}
+
+
+@pytest.mark.asyncio
 async def test_gold_standard_api_batch_and_gaps(tmp_path: Path) -> None:
     source = Source(quote(), quote(key="gap"), quote(key="constant"), quote(key="empty"))
     app = create_app(Settings(data_dir=tmp_path), adapters={MOCK_QUERY: source}, clock=source.clock)
@@ -299,7 +340,8 @@ async def test_gold_standard_api_batch_and_gaps(tmp_path: Path) -> None:
             data = (await client.get("offers")).json()
             assert batch.await_count == 1
         deals = {r["config_hash"]: r["deal"] for r in data["live"]}
-        assert deals["test"] == {
+        base_deal: dict[str, object] = {
+            "price_scope": "base_price",
             "is_good_deal": True,
             "weighted_mean": "1.958333",
             "p20": "2.000000",
@@ -311,6 +353,7 @@ async def test_gold_standard_api_batch_and_gaps(tmp_path: Path) -> None:
             "window_hours": 168,
             "reasons": [],
         }
+        assert deals["test"] == {**base_deal, "badge_eligible": True}
         assert deals["constant"]["reasons"] == ["constant_price"]
         assert deals["gap"]["query_coverage"] == "0.9167"
         empty = deals["empty"]
@@ -318,9 +361,9 @@ async def test_gold_standard_api_batch_and_gaps(tmp_path: Path) -> None:
         assert empty["query_coverage"] == "0" and empty["price_coverage"] is None
         assert empty["priced_seconds"] == 0 and not empty["is_good_deal"]
         trend = (await client.get("history", params=KEY)).json()
-        assert trend["deal"] == deals["test"] and not trend["truncated"]
+        assert trend["deal"] == base_deal and not trend["truncated"]
         day_view = (await client.get("history", params={**KEY, "window_hours": "24"})).json()
-        assert day_view["deal"] == {**deals["test"], "priced_seconds": 86400, "window_hours": 24}
+        assert day_view["deal"] == {**base_deal, "priced_seconds": 86400, "window_hours": 24}
         assert len(day_view["intervals"]) == 2
         assert (
             day_view["intervals"][0]["end"] == day_view["intervals"][1]["start"] == stamp(NOW - H)
@@ -355,7 +398,8 @@ async def test_mock_seed_once_validation_and_window_clipping(tmp_path: Path) -> 
             assert a["deal"]["reasons"] == ["constant_price"]
             params = {**KEY, "config_hash": "mock-A"}
             chart = (await client.get("history", params=params)).json()
-            assert chart["deal"] == a["deal"]
+            assert chart["deal"]["price_scope"] == "base_price"
+            assert {**chart["deal"], "badge_eligible": True} == a["deal"]
             left, sold, right = chart["intervals"]
             assert left["end"] == stamp(NOW - 48 * H)
             assert sold == {

@@ -42,7 +42,11 @@ XIANGONGYUN_DEFAULT_TTL_SECONDS: Final[int] = 180
 XIANGONGYUN_DISK_NOTE: Final[str] = "含默认系统盘/数据盘与基础网络，扩容盘与付费镜像另计"
 
 MAX_JSON_BYTES: Final[int] = 4 * 1024 * 1024
+MAX_JSON_DEPTH: Final[int] = 32
+MAX_LABEL_LEN: Final[int] = 128
 MAX_MACHINES: Final[int] = 256
+MAX_DCS_PER_MACHINE: Final[int] = 64
+MAX_OFFERS: Final[int] = 2048
 _PRICE_DIVISOR: Final[Decimal] = Decimal("100000000")
 
 _ALLOWED_HOSTS: Final[frozenset[str]] = frozenset(
@@ -118,17 +122,55 @@ def _as_list(value: object) -> list[object] | None:
     return list(value)  # pyright: ignore[reportUnknownArgumentType]
 
 
-def _as_str(value: object) -> str | None:
+def _as_str(value: object, *, max_len: int = MAX_LABEL_LEN) -> str | None:
     if isinstance(value, str):
         stripped = value.strip()
-        return stripped if stripped else None
+        if not stripped or len(stripped) > max_len:
+            return None
+        return stripped
     return None
+
+
+def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Reject deeply nested JSON before parsing (O(n), zero recursion)."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeded")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
 
 
 def _as_exact_int(value: object) -> int | None:
     if type(value) is int:
         return value
     return None
+
+
+def _optional_exact_int(
+    mapping: dict[str, object], key: str, *, status_code: int
+) -> tuple[bool, int | None]:
+    """Distinguish absent/null from malformed non-integer values."""
+    if key not in mapping or mapping[key] is None:
+        return False, None
+    val = mapping[key]
+    if type(val) is int:
+        return True, val
+    raise AdapterError(status_code=status_code)
 
 
 def normalize_xiangongyun_gpu(raw_name: str) -> str:
@@ -141,18 +183,19 @@ def normalize_xiangongyun_gpu(raw_name: str) -> str:
 
 def _build_digest(
     *,
+    scope: str,
     dc_id: int | None,
-    region: str,
     gpu_model_raw: str,
     vram_gb: int | None,
     cpu_core: int | None,
     memory_gb: int | None,
     disk_gb: int | None,
 ) -> str:
+    """Stable configuration identity separating per-DC, global-out, and unknown-DC scopes."""
     encoded = json.dumps(
         {
+            "scope": scope,
             "dc_id": dc_id,
-            "region": region,
             "gpu_model_raw": gpu_model_raw,
             "vram_gb": vram_gb,
             "cpu_core": cpu_core,
@@ -202,14 +245,21 @@ def parse_xiangongyun_machines(
         if not gpu_model_norm:
             raise AdapterError(status_code=status_code)
 
-        vram_raw = _as_exact_int(item.get("gpu_memory"))
+        _, vram_raw = _optional_exact_int(item, "gpu_memory", status_code=status_code)
         if vram_raw is not None and vram_raw < 0:
             raise AdapterError(status_code=status_code)
         vram_gb = vram_raw if vram_raw is not None and vram_raw > 0 else None
 
         price_raw = _as_exact_int(item.get("price_per_hour"))
         max_cards = _as_exact_int(item.get("max"))
-        if price_raw is None or price_raw < 0 or max_cards is None or max_cards < 0:
+        _, item_min = _optional_exact_int(item, "min", status_code=status_code)
+        if (
+            price_raw is None
+            or price_raw < 0
+            or max_cards is None
+            or max_cards < 0
+            or (item_min is not None and item_min < 0)
+        ):
             raise AdapterError(status_code=status_code)
 
         hourly: Decimal | None = None
@@ -220,10 +270,10 @@ def parse_xiangongyun_machines(
             except ValueError:
                 raise AdapterError(status_code=status_code) from None
 
-        cpu_core = _as_exact_int(item.get("cpu_core"))
-        ram_raw = _as_exact_int(item.get("memory"))
-        sys_disk = _as_exact_int(item.get("system_disk"))
-        data_disk = _as_exact_int(item.get("data_disk"))
+        _, cpu_core = _optional_exact_int(item, "cpu_core", status_code=status_code)
+        _, ram_raw = _optional_exact_int(item, "memory", status_code=status_code)
+        _, sys_disk = _optional_exact_int(item, "system_disk", status_code=status_code)
+        _, data_disk = _optional_exact_int(item, "data_disk", status_code=status_code)
         for val in (cpu_core, ram_raw, sys_disk, data_disk):
             if val is not None and val < 0:
                 raise AdapterError(status_code=status_code)
@@ -234,12 +284,29 @@ def parse_xiangongyun_machines(
         disk_gb = total_disk if total_disk > 0 else None
 
         raw_dcs = _as_list(item.get("data_center"))
-        if raw_dcs is None:
+        if raw_dcs is None or len(raw_dcs) > MAX_DCS_PER_MACHINE:
             raise AdapterError(status_code=status_code)
 
-        targets: list[tuple[int | None, str, bool]] = []
+        # Tuple: (scope, dc_id, region, zone, stock_level, availability)
+        targets: list[tuple[str, int | None, str, str | None, StockLevel, Availability]] = []
         if not raw_dcs:
-            targets.append((None, "全部区域", False))
+            if max_cards == 0:
+                # Confirmed global out-of-stock; never projected onto unconfirmed per-DC keys.
+                targets.append(
+                    (
+                        "global",
+                        None,
+                        "全网无可用机房",
+                        "global",
+                        StockLevel.S2,
+                        Availability.UNAVAILABLE,
+                    )
+                )
+            else:
+                # Positive max without listed datacenters: datacenter availability is unknown.
+                targets.append(
+                    ("unknown_dc", None, "机房未知", None, StockLevel.S1, Availability.UNKNOWN)
+                )
         else:
             for raw_dc in raw_dcs:
                 dc = _as_dict(raw_dc)
@@ -247,16 +314,46 @@ def parse_xiangongyun_machines(
                     raise AdapterError(status_code=status_code)
                 dc_id = _as_exact_int(dc.get("id"))
                 dc_name = _as_str(dc.get("name"))
-                if dc_id is None or dc_name is None:
+                _, dc_min = _optional_exact_int(dc, "min", status_code=status_code)
+                if (
+                    dc_id is None
+                    or dc_id < 0
+                    or dc_name is None
+                    or (dc_min is not None and dc_min < 0)
+                ):
                     raise AdapterError(status_code=status_code)
-                # Aligns with DeployV2 frontend: deployable iff price > 0, max > 0, and DC listed.
-                targets.append((dc_id, dc_name, max_cards > 0 and hourly is not None))
 
-        for dc_id, region, deployable in targets:
-            availability = Availability.AVAILABLE if deployable else Availability.UNAVAILABLE
+                # Separate stock/deployability evidence from price availability:
+                # zero price stays AVAILABLE with raw_price=None / P0 instead of UNAVAILABLE.
+                if max_cards == 0:
+                    stock_level = StockLevel.S2
+                    availability = Availability.UNAVAILABLE
+                else:
+                    mins = [m for m in (item_min, dc_min) if m is not None and m > 0]
+                    if mins:
+                        effective_min: int | None = max(mins)
+                    elif max_cards == 1:
+                        effective_min = 1
+                    else:
+                        effective_min = None
+
+                    if effective_min == 1:
+                        stock_level = StockLevel.S2
+                        availability = Availability.AVAILABLE
+                    else:
+                        # Single-card deployability is unconfirmed (min > 1 or omitted).
+                        stock_level = StockLevel.S1
+                        availability = Availability.UNKNOWN
+
+                targets.append(("dc", dc_id, dc_name, f"dc-{dc_id}", stock_level, availability))
+
+        if len(offers) + len(targets) > MAX_OFFERS:
+            raise AdapterError(status_code=status_code)
+
+        for scope, dc_id, region, zone, stock_level, availability in targets:
             digest = _build_digest(
+                scope=scope,
                 dc_id=dc_id,
-                region=region,
                 gpu_model_raw=gpu_model_raw,
                 vram_gb=vram_gb,
                 cpu_core=cpu_core,
@@ -269,13 +366,13 @@ def parse_xiangongyun_machines(
                     product=XIANGONGYUN_PRODUCT,
                     account_id=None,
                     region=region,
-                    zone=f"dc-{dc_id}" if dc_id is not None else None,
+                    zone=zone,
                     offer_id=f"xiangongyun:{digest}",
                     machine_id=None,
-                    config_hash=f"xiangongyun-v1:{digest}",
+                    config_hash=f"xiangongyun-v2:{digest}",
                     access_mode=AccessMode.PUBLIC,
-                    stock_level=StockLevel.S2,
-                    price_level=PriceLevel.P2 if hourly is not None else PriceLevel.P1,
+                    stock_level=stock_level,
+                    price_level=PriceLevel.P2 if hourly is not None else PriceLevel.P0,
                     availability=availability,
                     available_count=None,
                     count_unit=None,
@@ -297,7 +394,7 @@ def parse_xiangongyun_machines(
                     total_cny_per_hour=hourly,
                     extra_costs=_INCLUDED_EXTRAS,
                     stock_expires_at=expires_at,
-                    price_expires_at=expires_at,
+                    price_expires_at=expires_at if hourly is not None else None,
                     fetched_at=fetched_at,
                     expires_at=expires_at,
                     disk_note=XIANGONGYUN_DISK_NOTE,
@@ -342,7 +439,7 @@ class XiangongyunAdapter(ReadOnlyAdapter):
             if not _allowed_url(url):
                 raise AdapterError(status_code=200)
             try:
-                async with self._client.stream(
+                request = self._client.build_request(
                     "POST",
                     url,
                     json={},
@@ -351,8 +448,12 @@ class XiangongyunAdapter(ReadOnlyAdapter):
                         "Accept-Language": "zh-CN,zh;q=0.9",
                         "User-Agent": "gpu-radar/0.2",
                     },
-                    follow_redirects=False,
-                ) as response:
+                )
+                # Strip any jar-attached cookies or auth per hop without mutating shared jar.
+                request.headers.pop("cookie", None)
+                request.headers.pop("authorization", None)
+                response = await self._client.send(request, stream=True, follow_redirects=False)
+                try:
                     if response.is_redirect:
                         location = response.headers.get("location")
                         if hop == 3 or not location:
@@ -366,12 +467,24 @@ class XiangongyunAdapter(ReadOnlyAdapter):
                                 response.headers.get("Retry-After"), self._clock()
                             ),
                         )
+                    content_len = response.headers.get("content-length", "").strip()
+                    if (
+                        content_len.isascii()
+                        and content_len.isdigit()
+                        and int(content_len) > MAX_JSON_BYTES
+                    ):
+                        raise AdapterError(status_code=200)
                     data = bytearray()
                     async for chunk in response.aiter_bytes(65536):
-                        if len(data) + len(chunk) > MAX_JSON_BYTES:
+                        if (
+                            len(data) + len(chunk) > MAX_JSON_BYTES
+                            or response.num_bytes_downloaded > MAX_JSON_BYTES
+                        ):
                             raise AdapterError(status_code=200)
                         data.extend(chunk)
-                    parsed: object = json.loads(data.decode("utf-8"), parse_float=Decimal)
+                    text = data.decode("utf-8")
+                    _check_json_depth(text)
+                    parsed: object = json.loads(text, parse_float=Decimal)
                     doc = _as_dict(parsed)
                     if doc is None:
                         raise AdapterError(status_code=200)
@@ -381,6 +494,8 @@ class XiangongyunAdapter(ReadOnlyAdapter):
                         ttl_seconds=self._ttl_seconds,
                     )
                     break
+                finally:
+                    await response.aclose()
             except httpx.HTTPError:
                 raise AdapterError(status_code=None) from None
             except (UnicodeError, ValueError, RecursionError, ArithmeticError):

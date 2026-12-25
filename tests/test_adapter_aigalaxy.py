@@ -74,16 +74,19 @@ def test_parse_aigalaxy_uses_valid_cards_not_valid_hosts() -> None:
     offers = parse_aigalaxy_offers(
         SAMPLE_SELECTOR, SAMPLE_PRICEINFO, districts=districts, fetched_at=NOW
     )
-    # CPU skipped; 4090 has 1-card unavailable despite 2 ValidHosts; A100 has 1-card & 2-card live.
-    assert len(offers) == 3
-    rtx4090, a100_1, a100_2 = offers
+    # CPU skipped; explicit 0 tiers (4090 2-card, A100 4-card) kept for out-of-stock history.
+    assert len(offers) == 5
+    rtx4090_1, rtx4090_2, a100_1, a100_2, a100_4 = offers
 
-    assert rtx4090.provider == "aigalaxy"
-    assert rtx4090.region == "上海"
-    assert rtx4090.gpu_model_norm == "RTX 4090"
-    assert rtx4090.availability == Availability.UNAVAILABLE
-    assert rtx4090.available_count == 0
-    assert not evaluate_evidence(rtx4090, now=NOW).is_live
+    assert rtx4090_1.provider == "aigalaxy"
+    assert rtx4090_1.region == "上海"
+    assert rtx4090_1.gpu_model_norm == "RTX 4090"
+    assert rtx4090_1.availability == Availability.UNAVAILABLE
+    assert rtx4090_1.available_count == 0
+    assert not evaluate_evidence(rtx4090_1, now=NOW).is_live
+    assert rtx4090_2.gpu_count == 2 and rtx4090_2.availability == Availability.UNAVAILABLE
+    assert a100_4.gpu_count == 4 and a100_4.availability == Availability.UNAVAILABLE
+    assert a100_4.available_count == 0
 
     assert a100_1.gpu_model_norm == "A100-SXM4-40GB"
     assert a100_1.vram_gb == 40
@@ -136,14 +139,14 @@ async def test_aigalaxy_adapter_caches_options_and_handles_errors() -> None:
     async with httpx.AsyncClient() as client:
         adapter = AigalaxyAdapter(client, options_cache_ttl_seconds=60, clock=lambda: now[0])
         page = await adapter.fetch_offers(default_aigalaxy_query())
-        assert len(page.offers) == 3
+        assert len(page.offers) == 5
         assert opts_route.call_count == 1
         assert sel_route.call_count == 1
         assert price_route.call_count == 1
 
         now[0] += timedelta(seconds=30)
         filtered = await adapter.fetch_offers(default_aigalaxy_query(region="上海"))
-        assert len(filtered.offers) == 3
+        assert len(filtered.offers) == 5
         assert opts_route.call_count == 1
 
         now[0] += timedelta(seconds=61)
@@ -206,3 +209,205 @@ async def test_aigalaxy_rejects_invalid_query() -> None:
         ):
             with pytest.raises(AdapterError):
                 await adapter.fetch_offers(bad_query)
+
+
+def test_p1_05_conflicting_districts_or_empty_hosts_blocked_and_missing_key_unknown() -> None:
+    # Case 1: 2-card positive while ValidDistricts and ValidHosts are both empty; "1" key absent.
+    selector_conflict: dict[str, object] = {
+        "status": 0,
+        "data": {
+            "all_districts": ["d1", "d2"],
+            "all_gputypes": ["NVIDIA A100"],
+            "gpu_resource_map": {
+                "NVIDIA A100": {
+                    "ValidDistricts": [],
+                    "ValidCards": {"2": 1},
+                    "ValidHosts": [],
+                }
+            },
+        },
+    }
+    priceinfo: dict[str, object] = {
+        "status": 0,
+        "data": {
+            "gpuConfigsMap": {"NVIDIA A100": {"GpuMemory": 40, "KvmPriceHour": Decimal("2.75")}}
+        },
+    }
+    offers = parse_aigalaxy_offers(
+        selector_conflict, priceinfo, districts={"d1": "华东", "d2": "华北"}, fetched_at=NOW
+    )
+    assert len(offers) == 2
+    one_card, two_card = offers
+    # Absent "1" key is UNKNOWN (distinct from explicit 0)
+    assert one_card.gpu_count == 1
+    assert one_card.availability == Availability.UNKNOWN
+    assert one_card.available_count is None
+    assert not evaluate_evidence(one_card, now=NOW).is_live
+
+    # 2-card conflict must NOT borrow d1/d2 or pass live evidence
+    assert two_card.gpu_count == 2
+    assert "华东" not in two_card.region and "华北" not in two_card.region
+    assert two_card.stock_level == StockLevel.S1
+    assert two_card.same_host is None
+    assert not evaluate_evidence(two_card, now=NOW).is_live
+
+    # Case 2: ValidDistricts present, ValidHosts explicitly empty on 2-card -> same_host unconfirmed
+    selector_empty_hosts: dict[str, object] = {
+        "status": 0,
+        "data": {
+            "all_gputypes": ["NVIDIA A100"],
+            "gpu_resource_map": {
+                "NVIDIA A100": {
+                    "ValidDistricts": ["d1"],
+                    "ValidCards": {"1": 2, "2": 1},
+                    "ValidHosts": [],
+                }
+            },
+        },
+    }
+    h_offers = parse_aigalaxy_offers(
+        selector_empty_hosts, priceinfo, districts={"d1": "华东"}, fetched_at=NOW
+    )
+    assert evaluate_evidence(h_offers[0], now=NOW).is_live
+    assert h_offers[1].gpu_count == 2 and h_offers[1].same_host is None
+    ev2 = evaluate_evidence(h_offers[1], now=NOW)
+    assert not ev2.is_live and "same_host" in ev2.reasons
+
+
+def test_p1_06_aigalaxy_config_hash_tracks_vram_and_survives_district_changes() -> None:
+    def _sel(dists: list[str]) -> dict[str, object]:
+        return {
+            "status": 0,
+            "data": {
+                "all_gputypes": ["NVIDIA A100"],
+                "gpu_resource_map": {
+                    "NVIDIA A100": {
+                        "ValidDistricts": dists,
+                        "ValidCards": {"1": 2},
+                        "ValidHosts": ["h1"],
+                    }
+                },
+            },
+        }
+
+    def _price(vram: int) -> dict[str, object]:
+        return {
+            "status": 0,
+            "data": {
+                "gpuConfigsMap": {
+                    "NVIDIA A100": {"GpuMemory": vram, "KvmPriceHour": Decimal("2.75")}
+                }
+            },
+        }
+
+    o_40_d1 = parse_aigalaxy_offers(
+        _sel(["js"]), _price(40), districts={"js": "上海", "js4": "可用区4"}, fetched_at=NOW
+    )[0]
+    o_40_d12 = parse_aigalaxy_offers(
+        _sel(["js", "js4"]), _price(40), districts={"js": "上海", "js4": "可用区4"}, fetched_at=NOW
+    )[0]
+    o_80_d1 = parse_aigalaxy_offers(
+        _sel(["js"]), _price(80), districts={"js": "上海", "js4": "可用区4"}, fetched_at=NOW
+    )[0]
+
+    assert o_40_d1.config_hash.startswith("aigalaxy-kvm-v2:")
+    # District set fluctuation keeps history key continuous
+    assert o_40_d1.config_hash == o_40_d12.config_hash
+    assert o_40_d12.region == "上海/可用区4"
+    # VRAM change creates a distinct history key
+    assert o_40_d1.config_hash != o_80_d1.config_hash
+
+
+@pytest.mark.asyncio
+async def test_p1_08_aigalaxy_strips_cookies_per_hop_without_clearing_shared_jar() -> None:
+    seen_public_headers: list[dict[str, str]] = []
+    sel_hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sel_hits
+        url = str(request.url)
+        if url == "https://private.example/ping":
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "priv=keep; Path=/"},
+                json={"cookie": request.headers.get("cookie", "")},
+            )
+        seen_public_headers.append({k.lower(): v for k, v in request.headers.items()})
+        if url == AIGALAXY_OPTIONS_URL:
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "sid=opt; Path=/"},
+                json=SAMPLE_OPTIONS,
+            )
+        if url == AIGALAXY_SELECTOR_URL:
+            sel_hits += 1
+            if sel_hits == 1:
+                return httpx.Response(
+                    307,
+                    headers={
+                        "Location": AIGALAXY_SELECTOR_URL,
+                        "Set-Cookie": "sid=redir; Path=/",
+                    },
+                )
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "sid=sel; Path=/"},
+                json=SAMPLE_SELECTOR,
+            )
+        return httpx.Response(
+            200,
+            headers={"Set-Cookie": "sid=price; Path=/"},
+            text='{"status":0,"data":{"gpuConfigsMap":{'
+            '"GeForce RTX 4090":{"GpuMemory":24,"KvmPriceHour":1.65},'
+            '"NVIDIA A100-SXM4-40GB":{"GpuMemory":40,"KvmPriceHour":2.75}'
+            '},"price":{},"gpuMemMap":{}}}',
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await client.get("https://private.example/ping")
+        adapter = AigalaxyAdapter(client, clock=lambda: NOW)
+        await adapter.fetch_offers(default_aigalaxy_query())
+        await adapter.fetch_offers(default_aigalaxy_query())
+        priv_resp = await client.get("https://private.example/ping")
+        assert "priv=keep" in priv_resp.json()["cookie"]
+
+    assert len(seen_public_headers) == 6
+    for hdrs in seen_public_headers:
+        assert "cookie" not in hdrs and "authorization" not in hdrs
+
+
+@pytest.mark.asyncio
+async def test_p1_10_aigalaxy_enforces_depth_label_and_expansion_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deep_json = "{" + '"a":' * 35 + "1" + "}" * 35
+
+    def deep_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == AIGALAXY_OPTIONS_URL:
+            return httpx.Response(200, json=SAMPLE_OPTIONS)
+        return httpx.Response(200, text=deep_json)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(deep_handler)) as client:
+        adapter = AigalaxyAdapter(client, clock=lambda: NOW)
+        with pytest.raises(AdapterError) as exc:
+            await adapter.fetch_offers(default_aigalaxy_query())
+        assert exc.value.status_code == 200
+
+    import gpu_radar.adapters.aigalaxy as aigalaxy_mod
+
+    districts = parse_aigalaxy_districts(SAMPLE_OPTIONS)
+    # Exact offer boundary passes; +1 fails whole snapshot
+    monkeypatch.setattr(aigalaxy_mod, "MAX_OFFERS", 5)
+    assert (
+        len(
+            parse_aigalaxy_offers(
+                SAMPLE_SELECTOR, SAMPLE_PRICEINFO, districts=districts, fetched_at=NOW
+            )
+        )
+        == 5
+    )
+    monkeypatch.setattr(aigalaxy_mod, "MAX_OFFERS", 4)
+    with pytest.raises(AdapterError):
+        parse_aigalaxy_offers(
+            SAMPLE_SELECTOR, SAMPLE_PRICEINFO, districts=districts, fetched_at=NOW
+        )

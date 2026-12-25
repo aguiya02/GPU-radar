@@ -273,6 +273,205 @@ def test_parse_gpuhome_products_rejects_corrupt_skus(bad_sku: dict[str, object])
     assert exc_info.value.status_code == 200
 
 
+@pytest.mark.parametrize(
+    "bad_sku",
+    [
+        # Bool gpu_num / price must never silently fall back to valid parent fields (R2 P1-04)
+        {
+            "gpu_sku_id": 1,
+            "datacenter_id": 13,
+            "gpu_num": True,
+            "current_price": True,
+            "nodes_left": 2,
+        },
+        {
+            "gpu_sku_id": 1,
+            "datacenter_id": 13,
+            "gpu_num": 1,
+            "current_price": "145",
+            "nodes_left": 2,
+        },
+        {
+            "gpu_sku_id": 1,
+            "datacenter_id": 13,
+            "gpu_num": 4,
+            "current_price": "145",
+            "nodes_left": 2,
+        },
+        # Cross-card-count inheritance from 1-GPU parent price is forbidden
+        {"gpu_sku_id": 1, "datacenter_id": 13, "gpu_num": 4, "nodes_left": 2},
+        {
+            "gpu_sku_id": 1,
+            "datacenter_id": 13,
+            "gpu_num": 4,
+            "current_price": None,
+            "nodes_left": 2,
+        },
+        # Malformed optional CPU/memory must fail rather than fall back
+        {
+            "gpu_sku_id": 1,
+            "datacenter_id": 13,
+            "gpu_num": 1,
+            "current_price": 145,
+            "cpu_per_gpu": True,
+            "nodes_left": 2,
+        },
+    ],
+)
+def test_p1_04_rejects_corrupt_sku_fields_even_with_valid_parent_price(
+    bad_sku: dict[str, object],
+) -> None:
+    payload: dict[str, object] = {
+        "code": 0,
+        "data": [
+            {
+                "gpu_name": "RTX 4090",
+                "gpu_memory": 25769803776,
+                "gpu_num": 1,
+                "current_price": 145,
+                "cpu_per_gpu": 12,
+                "mem_per_gpu": 34359738368,
+                "product_skus": [bad_sku],
+            }
+        ],
+    }
+    with pytest.raises(AdapterError) as exc_info:
+        parse_gpuhome_products(payload, datacenters={13: "上海2区"}, fetched_at=NOW)
+    assert exc_info.value.status_code == 200
+
+
+def test_p1_04_allows_parent_inheritance_only_when_card_count_matches() -> None:
+    payload: dict[str, object] = {
+        "code": 0,
+        "data": [
+            {
+                "gpu_name": "RTX 4090",
+                "gpu_memory": 25769803776,
+                "gpu_num": 2,
+                "current_price": 290,
+                "product_skus": [
+                    {"gpu_sku_id": 10, "datacenter_id": 13, "nodes_left": 1},
+                    {
+                        "gpu_sku_id": 11,
+                        "datacenter_id": 13,
+                        "gpu_num": 4,
+                        "current_price": 580,
+                        "nodes_left": 1,
+                    },
+                ],
+            }
+        ],
+    }
+    offers = parse_gpuhome_products(payload, datacenters={13: "上海2区"}, fetched_at=NOW)
+    assert len(offers) == 2
+    assert offers[0].gpu_count == 2 and offers[0].raw_price == Decimal("2.90")
+    assert offers[1].gpu_count == 4 and offers[1].raw_price == Decimal("5.80")
+
+
+@pytest.mark.asyncio
+async def test_p1_08_gpuhome_strips_cookies_per_hop_without_clearing_shared_jar() -> None:
+    seen_public_headers: list[dict[str, str]] = []
+    prod_hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal prod_hits
+        url = str(request.url)
+        if url == "https://private.example/ping":
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "priv=keep; Path=/"},
+                json={"cookie": request.headers.get("cookie", "")},
+            )
+        seen_public_headers.append({k.lower(): v for k, v in request.headers.items()})
+        if url == GPUHOME_DATACENTERS_URL:
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "sid=dc_cookie; Path=/"},
+                json=SAMPLE_DATACENTERS,
+            )
+        prod_hits += 1
+        if prod_hits == 1:
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": GPUHOME_PRODUCTS_URL,
+                    "Set-Cookie": "sid=redir_cookie; Path=/",
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"Set-Cookie": "sid=prod_cookie; Path=/"},
+            json=SAMPLE_PRODUCTS,
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        # Pre-seed a private cookie on the shared client
+        await client.get("https://private.example/ping")
+        adapter = GpuhomeAdapter(client, clock=lambda: NOW)
+        await adapter.fetch_offers(default_gpuhome_query())
+        # Second round must still send zero Cookie / Authorization headers
+        await adapter.fetch_offers(default_gpuhome_query())
+        # Private cookie jar on the shared client must remain intact
+        priv_resp = await client.get("https://private.example/ping")
+        assert "priv=keep" in priv_resp.json()["cookie"]
+
+    assert len(seen_public_headers) == 4
+    for hdrs in seen_public_headers:
+        assert "cookie" not in hdrs and "authorization" not in hdrs
+
+
+@pytest.mark.asyncio
+async def test_p1_10_gpuhome_enforces_depth_label_and_expansion_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Deep JSON nesting rejected before json.loads recursion
+    deep_json = "[" * 40 + "]" * 40
+
+    def deep_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == GPUHOME_DATACENTERS_URL:
+            return httpx.Response(200, json=SAMPLE_DATACENTERS)
+        return httpx.Response(200, text=deep_json)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(deep_handler)) as client:
+        adapter = GpuhomeAdapter(client, clock=lambda: NOW)
+        with pytest.raises(AdapterError) as exc:
+            await adapter.fetch_offers(default_gpuhome_query())
+        assert exc.value.status_code == 200
+
+    # Overlong label rejected
+    long_label_payload: dict[str, object] = {
+        "code": 0,
+        "data": [
+            {
+                "gpu_name": "X" * 129,
+                "gpu_memory": 25769803776,
+                "product_skus": [
+                    {
+                        "gpu_sku_id": 1,
+                        "datacenter_id": 13,
+                        "gpu_num": 1,
+                        "current_price": 100,
+                        "nodes_left": 1,
+                    }
+                ],
+            }
+        ],
+    }
+    with pytest.raises(AdapterError):
+        parse_gpuhome_products(long_label_payload, datacenters={13: "上海2区"}, fetched_at=NOW)
+
+    # Exact expansion boundary passes; +1 fails whole snapshot (never partial)
+    import gpu_radar.adapters.gpuhome as gpuhome_mod
+
+    monkeypatch.setattr(gpuhome_mod, "MAX_SKUS", 3)
+    dcs = parse_gpuhome_datacenters(SAMPLE_DATACENTERS)
+    assert len(parse_gpuhome_products(SAMPLE_PRODUCTS, datacenters=dcs, fetched_at=NOW)) == 3
+    monkeypatch.setattr(gpuhome_mod, "MAX_SKUS", 2)
+    with pytest.raises(AdapterError):
+        parse_gpuhome_products(SAMPLE_PRODUCTS, datacenters=dcs, fetched_at=NOW)
+
+
 @pytest.mark.asyncio
 async def test_rejects_wrong_product_scope_or_page() -> None:
     async with httpx.AsyncClient() as client:

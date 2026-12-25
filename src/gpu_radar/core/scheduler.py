@@ -14,9 +14,11 @@ from time import monotonic_ns
 
 from gpu_radar.adapters.base import AdapterError, OfferQuery, ReadOnlyAdapter
 from gpu_radar.core.health import Clock, Failure, HealthKey, HealthMonitor, utcnow
+from gpu_radar.core.history import representative_offers
 from gpu_radar.core.models import GPUOffer
 from gpu_radar.db.writer import Writer, event, invalidate_history
 
+MAX_OFFERS_PER_SOURCE = 2048
 _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
@@ -76,10 +78,17 @@ class Scheduler:
         clock: Clock = utcnow,
         workers: int = 4,
         timeout: int = 20,
+        max_offers_per_source: int = MAX_OFFERS_PER_SOURCE,
         forbidden_secrets: frozenset[str] = frozenset(),
     ) -> None:
         if workers < 1 or timeout <= 0:
             raise ValueError("Invalid scheduler limits")
+        if (
+            type(max_offers_per_source) is not int
+            or not 1 <= max_offers_per_source <= MAX_OFFERS_PER_SOURCE
+        ):
+            raise ValueError("Invalid per-source offer limit")
+        self.max_offers_per_source = max_offers_per_source
         self.db = db
         self.clock = clock
         self.health = HealthMonitor(db, clock)
@@ -193,9 +202,15 @@ class Scheduler:
     async def _fetch(self, q: OfferQuery) -> Refresh:
         scope = scope_of(q)
         source = source_id(q)
+        rows = await self.db.read(
+            "SELECT observed_at FROM source_observations WHERE source=?", source
+        )
+        last = datetime.fromisoformat(rows[0][0]) if rows else None
         saved = await self.db.health(scope.key)
         probe = q in self._probes
         self._probes.discard(q)
+        if last and self.clock() < last:
+            return await self._clock_anomaly(scope, source, last)
         if saved:
             state, _, retry = saved
             if state.status == "red" and not probe:
@@ -217,6 +232,11 @@ class Scheduler:
                         break
                     seen.add(page)
                     response = await self.adapters[q].fetch_offers(replace(q, page=page))
+                    # Count all pages before validation or deduplication. A partial
+                    # snapshot would incorrectly invalidate omitted configurations.
+                    if len(items) + len(response.offers) > self.max_offers_per_source:
+                        failure = "schema"
+                        break
                     validated_page: list[GPUOffer] = []
                     for raw_item in response.offers:
                         item = GPUOffer.model_validate(raw_item.model_dump(mode="python"))
@@ -247,13 +267,39 @@ class Scheduler:
         except Exception:
             failure = "partial" if len(seen) > 1 else "transport"
         latency = (monotonic_ns() - started) // 1_000_000
+        observed = self.clock()
+        if last and observed < last:
+            return await self._clock_anomaly(scope, source, last)
         if not failure:
             try:
-                return await self._publish(scope, source, items, version, latency)
+                items = list(representative_offers(items).values())
+                if any(
+                    o.fetched_at > observed or (last is not None and o.fetched_at < last)
+                    for o in items
+                ):
+                    return await self._clock_anomaly(scope, source, last)
+                return await self._publish(scope, source, items, version, latency, observed)
             except ValueError:
                 failure = "schema"
         failures = saved[0].consecutive_failures if saved else 0
         return await self._failed(scope, source, failure, delay, failures, latency)
+
+    async def _clock_anomaly(self, scope: HealthKey, source: str, last: datetime | None) -> Refresh:
+        # Do not call _failed: an out-of-order failure must not truncate evidence.
+        await self.db.transaction(
+            ("UPDATE snapshots SET valid=0 WHERE source=?", (source,)),
+            (
+                "UPDATE provider_health SET payload=json_set(payload,'$.status','yellow') "
+                "WHERE health_key=? AND json_extract(payload,'$.status')='green'",
+                (scope.key,),
+            ),
+            event(
+                "alert",
+                {"product": scope.product, "endpoint": scope.endpoint, "reason": "clock_anomaly"},
+                self.clock(),
+            ),
+        )
+        return Refresh(source, "clock_anomaly", retry_at=last)
 
     async def _failed(
         self,
@@ -295,7 +341,13 @@ class Scheduler:
         return Refresh(source, "unknown", retry_at=retry_at)
 
     async def _publish(
-        self, scope: HealthKey, source: str, items: list[GPUOffer], version: int, latency: int
+        self,
+        scope: HealthKey,
+        source: str,
+        items: list[GPUOffer],
+        version: int,
+        latency: int,
+        observed: datetime,
     ) -> Refresh:
         expiry = min(
             (
@@ -316,6 +368,6 @@ class Scheduler:
             tuple(items),
             health_key=scope.key,
             extra=(*changes, notification),
-            observed_at=self.clock(),
+            observed_at=observed,
         )
         return Refresh(source, "published" if published else "stale", version)
