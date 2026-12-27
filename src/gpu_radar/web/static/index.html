@@ -1,48 +1,117 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GPU Radar · 全网算力比价雷达</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261225b">
+  <title>GPU Radar · 算力比价终端</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261225h">
 </head>
 <body>
   <div class="app-shell">
+    <!-- Minimal Precision Topbar (~52px) -->
     <header class="topbar">
-      <div class="brand-group">
-        <div class="brand-mark" aria-hidden="true">GR</div>
-        <div>
-          <h1 class="brand-title">GPU Radar <span class="brand-sub">算力比价雷达</span></h1>
-          <p class="brand-desc">价格优先 · 三维可核验证据 · 按本次任务真实总花费排序</p>
+      <div class="topbar-left">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <circle cx="12" cy="12" r="4.5"></circle>
+              <line x1="12" y1="12" x2="18.2" y2="6.2"></line>
+            </svg>
+          </span>
+          <h1 class="brand-title">GPU Radar</h1>
+          <span class="brand-divider" aria-hidden="true">/</span>
+          <span class="brand-tag">CNY 实时算力比价</span>
+        </div>
+        <div class="status-cluster">
+          <span id="mode-badge" class="pill pill-muted">模式加载中</span>
+          <span id="sse-badge" class="pill pill-warn">
+            <span class="dot dot-pulse" aria-hidden="true"></span>
+            <span id="sse-text">连接实时流...</span>
+          </span>
+          <span id="last-updated" class="meta-time num">尚未刷新</span>
         </div>
       </div>
-      <div class="status-controls">
-        <span id="mode-badge" class="pill pill-muted">模式加载中</span>
-        <span id="sse-badge" class="pill pill-warn">
-          <span class="dot" aria-hidden="true"></span>
-          <span id="sse-text">连接实时流...</span>
-        </span>
-        <span id="last-updated" class="meta-time">尚未刷新</span>
-        <button id="refresh-btn" type="button" class="btn btn-primary">立即刷新</button>
+
+      <div class="topbar-right">
+        <button id="cmd-trigger-btn" type="button" class="cmd-trigger" aria-label="快捷搜索 GPU 或平台">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7"></circle>
+            <line x1="20" y1="20" x2="16.2" y2="16.2"></line>
+          </svg>
+          <span class="cmd-trigger-text">搜索卡型 / 平台...</span>
+          <kbd class="kbd num">⌘K</kbd>
+        </button>
+
+        <button id="theme-toggle-btn" type="button" class="btn btn-icon" aria-label="切换明暗主题" title="切换明暗主题">
+          <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <line x1="12" y1="2" x2="12" y2="4.5"></line>
+            <line x1="12" y1="19.5" x2="12" y2="22"></line>
+            <line x1="4.93" y1="4.93" x2="6.7" y2="6.7"></line>
+            <line x1="17.3" y1="17.3" x2="19.07" y2="19.07"></line>
+            <line x1="2" y1="12" x2="4.5" y2="12"></line>
+            <line x1="19.5" y1="12" x2="22" y2="12"></line>
+            <line x1="4.93" y1="19.07" x2="6.7" y2="17.3"></line>
+            <line x1="17.3" y1="6.7" x2="19.07" y2="4.93"></line>
+          </svg>
+          <svg id="theme-icon-moon" class="theme-icon hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <button id="refresh-btn" type="button" class="btn btn-primary btn-sm-h">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+          <span id="refresh-btn-label">立即刷新</span>
+        </button>
       </div>
     </header>
 
     <div id="toast-bar" class="toast-bar" aria-live="polite"></div>
 
-    <section class="panel health-panel" aria-label="平台健康灯">
-      <div class="panel-head">
-        <h2>平台健康灯</h2>
-        <span class="panel-hint">灰未配 · 绿有效 · 黄过期/退避 · 红暂停（失败绝不当零库存）</span>
+    <!-- Compact Health Strip & Dynamic Market Pulse Ticker -->
+    <section class="telemetry-band" aria-label="平台健康状态与市场脉搏">
+      <div class="health-bar-panel">
+        <div class="strip-head">
+          <span class="strip-title" title="绿有效 · 黄退避/过期 · 红暂停（支持人工探测，失败绝不当零库存）">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+            </svg>
+            平台健康
+          </span>
+        </div>
+        <div id="health-grid" class="health-grid">
+          <div class="empty-inline">正在读取平台健康状态...</div>
+        </div>
       </div>
-      <div id="health-grid" class="health-grid">
-        <div class="empty-inline">正在读取平台健康状态...</div>
+
+      <div class="ticker-panel" aria-label="热门卡型市场脉搏">
+        <div class="strip-head">
+          <span class="strip-title" title="动态聚合实时榜最低价与 7 日均价偏离，点击按卡型筛选">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 6 13.5 15.5 8.5 10.5 1 18"></polyline>
+              <polyline points="17 6 23 6 23 12"></polyline>
+            </svg>
+            市场脉搏
+          </span>
+        </div>
+        <div id="market-ticker" class="market-ticker">
+          <div class="empty-inline">等待实时榜数据聚合...</div>
+        </div>
       </div>
     </section>
 
-    <section class="panel controls-panel" aria-label="任务参数与筛选">
+    <!-- Sticky Multi-Dimensional Filter Console + KPI Bar -->
+    <section class="panel controls-panel sticky-console" aria-label="任务参数与筛选">
       <div class="controls-row">
         <div class="control-block duration-block">
-          <label class="control-label" for="runtime-input">预计运行时长（分钟）</label>
+          <div class="control-label-row">
+            <label class="control-label" for="runtime-input">预计时长（分钟）</label>
+            <span id="runtime-slider-readout" class="slider-readout num">2h · 120m</span>
+          </div>
           <div class="duration-group">
             <div class="preset-chips" role="group" aria-label="快捷时长">
               <button type="button" class="chip" data-minutes="60">1h</button>
@@ -51,7 +120,8 @@
               <button type="button" class="chip" data-minutes="480">8h</button>
               <button type="button" class="chip" data-minutes="1440">24h</button>
             </div>
-            <input id="runtime-input" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="120" class="input input-sm">
+            <input id="runtime-input" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="120" class="input input-sm num">
+            <input id="runtime-slider" type="range" min="30" max="1440" step="30" value="120" class="range-slider" aria-label="预计时长滑块">
           </div>
         </div>
 
@@ -61,14 +131,14 @@
           <datalist id="gpu-model-list"></datalist>
         </div>
 
-        <div class="control-block control-sm">
+        <div class="control-block control-xs">
           <label class="control-label" for="count-filter">卡数</label>
-          <input id="count-filter" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" placeholder="任意" class="input">
+          <input id="count-filter" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" placeholder="任意" class="input num">
         </div>
 
         <div class="control-block control-sm">
           <label class="control-label" for="max-cost-filter">最高总价 (¥)</label>
-          <input id="max-cost-filter" type="text" inputmode="decimal" placeholder="不限" class="input">
+          <input id="max-cost-filter" type="text" inputmode="decimal" placeholder="不限" class="input num">
         </div>
 
         <div class="control-block control-sm">
@@ -81,11 +151,21 @@
         </div>
 
         <div class="control-actions">
-          <button id="apply-filter-btn" type="button" class="btn btn-secondary">应用筛选</button>
-          <button id="reset-filter-btn" type="button" class="btn btn-ghost">重置</button>
+          <button id="apply-filter-btn" type="button" class="btn btn-secondary btn-sm-h">应用</button>
+          <button id="reset-filter-btn" type="button" class="btn btn-ghost btn-sm-h">重置</button>
         </div>
       </div>
 
+      <!-- Quick GPU Capsules + Active Filter Chips -->
+      <div class="filter-secondary-row">
+        <div class="quick-models-wrap">
+          <span class="quick-label">热门型号</span>
+          <div id="gpu-quick-chips" class="quick-chips" role="group" aria-label="热门卡型快选"></div>
+        </div>
+        <div id="active-filters" class="active-filters hidden" aria-label="已激活筛选条件"></div>
+      </div>
+
+      <!-- Compact 6-Metric KPI Bar -->
       <div class="kpi-strip">
         <div class="kpi-card">
           <span class="kpi-label">实时有货（可排）</span>
@@ -100,7 +180,7 @@
           <strong id="kpi-lowest" class="kpi-value num">-</strong>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">估价不完整（未排名）</span>
+          <span class="kpi-label">估价不完整（隔离）</span>
           <strong id="kpi-unranked" class="kpi-value num">-</strong>
         </div>
         <div class="kpi-card">
@@ -116,36 +196,66 @@
 
     <main class="main-grid">
       <div class="primary-col">
-        <section class="panel" aria-label="实时有货低价榜">
+        <!-- 1. Ranked Live Offers -->
+        <section class="panel table-panel" aria-label="实时有货低价榜">
           <div class="panel-head">
-            <h2>实时有货低价榜 <span id="live-count-badge" class="count-badge num">0</span></h2>
-            <span id="live-subtitle" class="panel-hint">按 120 分钟预计任务总花费升序 · 须满足 S2+/P2+ 且未过期</span>
+            <div class="panel-title-group">
+              <h2>实时有货低价榜 <span id="live-count-badge" class="count-badge num">0</span></h2>
+              <span id="live-subtitle" class="panel-hint">120 分钟总花费升序</span>
+            </div>
           </div>
+
           <div class="table-wrap">
-            <table class="offer-table">
+            <table class="offer-table" id="live-table">
               <thead>
                 <tr>
-                  <th>#</th>
-                  <th>平台 / 区域</th>
-                  <th>GPU 规格</th>
-                  <th class="align-right">计价与近 7 天好价</th>
-                  <th class="align-right">预计总价</th>
-                  <th>计费与附加</th>
-                  <th>三维证据</th>
-                  <th>趋势 / 核验</th>
+                  <th class="col-check" title="勾选以并排对比">
+                    <span class="sr-only">对比</span>
+                  </th>
+                  <th class="col-rank">#</th>
+                  <th class="col-provider">平台 / 区域</th>
+                  <th class="col-spec">
+                    <button type="button" class="sort-btn" data-sort-key="vram">
+                      <span>GPU 规格 / 显存</span>
+                      <span class="sort-indicator" aria-hidden="true"></span>
+                    </button>
+                  </th>
+                  <th class="col-price align-right">
+                    <button type="button" class="sort-btn sort-btn-right" data-sort-key="unit_price">
+                      <span>单价与 7 日定位</span>
+                      <span class="sort-indicator" aria-hidden="true"></span>
+                    </button>
+                  </th>
+                  <th class="col-total align-right">
+                    <button type="button" class="sort-btn sort-btn-right active asc" data-sort-key="cost">
+                      <span>预计总价</span>
+                      <span class="sort-indicator" aria-hidden="true"></span>
+                    </button>
+                  </th>
+                  <th class="col-value align-right">
+                    <button type="button" class="sort-btn sort-btn-right" data-sort-key="value">
+                      <span>计费 / 性价比</span>
+                      <span class="sort-indicator" aria-hidden="true"></span>
+                    </button>
+                  </th>
+                  <th class="col-evidence align-center">三维证据</th>
+                  <th class="col-actions align-right">操作</th>
                 </tr>
               </thead>
               <tbody id="live-tbody">
-                <tr><td colspan="8" class="empty-cell">加载中...</td></tr>
+                <tr><td colspan="9" class="empty-cell">加载中...</td></tr>
               </tbody>
             </table>
           </div>
         </section>
 
-        <section id="unranked-section" class="panel hidden" aria-label="有货但估价不完整">
+        <!-- 2. Unranked (Incomplete Estimate Isolation) -->
+        <section id="unranked-section" class="panel table-panel hidden" aria-label="有货但估价不完整">
           <div class="panel-head">
-            <h2>有货但估价不完整（不参与最低总价排名） <span id="unranked-count-badge" class="count-badge num">0</span></h2>
-            <span class="panel-hint">存在未知附加费或币种/规则缺失，严禁置零凑数</span>
+            <div class="panel-title-group">
+              <h2>有货但估价不完整（隔离区） <span id="unranked-count-badge" class="count-badge num">0</span></h2>
+              <span class="panel-hint">存在未知附加费或币种/规则缺失，严禁置零凑数与亮可比好价标</span>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="offer-table">
@@ -164,12 +274,19 @@
           </div>
         </section>
 
-        <details id="ref-section" class="panel ref-details" aria-label="参考区">
+        <!-- 3. Reference Isolation (<details>/<summary>, collapsed by default) -->
+        <details id="ref-section" class="panel table-panel ref-details" aria-label="参考区">
           <summary class="panel-head ref-summary">
-            <h2>参考区 <span id="ref-count-badge" class="count-badge num">0</span></h2>
-            <div class="panel-head-actions">
+            <div class="panel-title-group">
+              <h2>参考区 <span id="ref-count-badge" class="count-badge num">0</span></h2>
               <span class="panel-hint">缺货、宣传起售价（P0）、区域级库存或过期快照一律隔离于此</span>
-              <span id="ref-toggle-btn" class="ref-chevron" aria-label="展开参考区" title="展开参考区"><svg class="ref-triangle" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><polygon points="3,2 10,6 3,10"></polygon></svg></span>
+            </div>
+            <div class="panel-head-actions">
+              <span id="ref-toggle-btn" class="ref-chevron" aria-label="展开参考区" title="展开参考区">
+                <svg class="ref-triangle" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+                  <polygon points="3,2 10,6 3,10"></polygon>
+                </svg>
+              </span>
             </div>
           </summary>
           <div id="ref-body-wrap" class="table-wrap">
@@ -192,41 +309,43 @@
         </details>
       </div>
 
+      <!-- Right Sidebar: Wishlist Monitor & SSE Log -->
       <aside class="side-col">
         <section class="panel" aria-label="愿望单管理">
           <div class="panel-head">
             <h2>愿望单监控</h2>
-            <span id="notify-status-hint" class="panel-hint">正在检测通知通道...</span>
+            <span id="notify-status-hint" class="notify-pill" title="命中后由系统通知通道异步投递；若启用系统勿扰模式，桌面横幅可能被静默折叠。">正在检测通知通道...</span>
           </div>
+          <p id="notify-dnd-note" class="sr-only"></p>
 
           <form id="intent-form" class="intent-form">
             <div class="form-row">
               <div class="field">
                 <label for="intent-gpu">目标卡型 *</label>
-                <input id="intent-gpu" name="gpu_model_norm" type="text" maxlength="96" list="gpu-model-list" required placeholder="如 RTX 4090 或 A30" class="input">
+                <input id="intent-gpu" name="gpu_model_norm" type="text" maxlength="96" list="gpu-model-list" required placeholder="如 RTX 4090 或 A100" class="input">
               </div>
               <div class="field field-sm">
                 <label for="intent-count">卡数 *</label>
-                <input id="intent-count" name="gpu_count" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="1" required class="input">
+                <input id="intent-count" name="gpu_count" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="1" required class="input num">
               </div>
             </div>
             <div class="form-row">
               <div class="field">
                 <label for="intent-runtime">预计时长 (分) *</label>
-                <input id="intent-runtime" name="runtime_minutes" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="120" required class="input">
+                <input id="intent-runtime" name="runtime_minutes" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" value="120" required class="input num">
               </div>
               <div class="field">
                 <label for="intent-budget">总价预算上限 (¥)</label>
-                <input id="intent-budget" name="budget_cny" type="text" inputmode="decimal" placeholder="如 4.50（可空）" class="input">
+                <input id="intent-budget" name="budget_cny" type="text" inputmode="decimal" placeholder="如 4.50（可空）" class="input num">
               </div>
             </div>
             <div class="form-row">
               <div class="field">
                 <label for="intent-vram">最低显存 (GB)</label>
-                <input id="intent-vram" name="min_vram_gb" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" placeholder="可选，如 24" class="input">
+                <input id="intent-vram" name="min_vram_gb" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="7" placeholder="可选，如 24" class="input num">
               </div>
               <div class="field field-submit">
-                <button type="submit" class="btn btn-primary btn-full">添加愿望单</button>
+                <button type="submit" class="btn btn-primary btn-full btn-sm-h">添加监控</button>
               </div>
             </div>
             <p id="intent-error" class="form-error hidden"></p>
@@ -250,6 +369,57 @@
     </main>
   </div>
 
+  <!-- Floating Comparison Dock (2~4 selected live offers) -->
+  <div id="compare-dock" class="compare-dock hidden" role="region" aria-label="多报价对比坞">
+    <div class="compare-dock-inner">
+      <div class="compare-dock-left">
+        <span class="compare-dock-title">
+          已选对比 <strong id="compare-count" class="num">0</strong> / 4
+        </span>
+        <div id="compare-chips" class="compare-chips"></div>
+      </div>
+      <div class="compare-dock-actions">
+        <button id="compare-clear-btn" type="button" class="btn btn-ghost btn-xs">清空</button>
+        <button id="compare-open-btn" type="button" class="btn btn-primary btn-sm-h" disabled>开始深度对比</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Side-by-Side Comparison Drawer -->
+  <div id="compare-drawer" class="modal-backdrop drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="compare-drawer-title">
+    <div class="drawer-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="compare-drawer-title" class="modal-title">深度并排对比</h2>
+          <p id="compare-drawer-sub" class="modal-sub num">基于精确十进制口径计算，高亮每项最优值</p>
+        </div>
+        <button id="compare-close-btn" type="button" class="btn btn-secondary btn-xs">关闭</button>
+      </div>
+      <div id="compare-body" class="compare-body"></div>
+    </div>
+  </div>
+
+  <!-- Command Palette Search Modal (/ or Cmd+K) -->
+  <div id="cmd-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cmd-input">
+    <div class="cmd-card">
+      <div class="cmd-input-wrap">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="20" y1="20" x2="16.2" y2="16.2"></line>
+        </svg>
+        <input id="cmd-input" type="text" class="cmd-input" placeholder="输入卡型（如 RTX 4090 / A100）或平台名称快速定位..." autocomplete="off">
+        <kbd class="kbd num">ESC</kbd>
+      </div>
+      <div id="cmd-results" class="cmd-results" role="listbox" aria-label="快捷搜索结果"></div>
+      <div class="cmd-foot">
+        <span><kbd class="kbd num">↑↓</kbd> 选择</span>
+        <span><kbd class="kbd num">↵</kbd> 应用</span>
+        <span><kbd class="kbd num">ESC</kbd> 关闭</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Native SVG Historical Price Trend Modal -->
   <div id="trend-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="trend-title">
     <div class="modal-card">
       <div class="modal-head">
@@ -310,6 +480,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225b" defer></script>
+  <script src="/static/app.js?v=20261225h" defer></script>
 </body>
 </html>

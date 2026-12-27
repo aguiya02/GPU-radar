@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261225b" in html
+    assert "?v=20261225h" in html
 
     node = shutil.which("node")
     if not node:
@@ -478,3 +478,387 @@ function collectText(root, out = []) {
     )
     assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
     assert proc.stdout.strip() == "DOM_OK"
+
+
+def test_v03_dashboard_theme_ticker_drawer_compare_and_cmd_palette() -> None:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    # Visual & engineering contracts: dual theme tokens, tabular-nums, new interactive IDs
+    assert '[data-theme="dark"]' in css
+    assert "tabular-nums" in css
+    for element_id in (
+        "theme-toggle-btn",
+        "cmd-trigger-btn",
+        "cmd-modal",
+        "cmd-input",
+        "cmd-results",
+        "market-ticker",
+        "runtime-slider",
+        "gpu-quick-chips",
+        "active-filters",
+        "compare-dock",
+        "compare-drawer",
+        "compare-body",
+    ):
+        assert f'id="{element_id}"' in html
+    assert "divDecimal(" in js and "pctDeviationDecimal(" in js
+    assert "/api/v1/health/probe" in js
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...xs) { xs.forEach((x) => this.set.add(x)); }
+  remove(...xs) { xs.forEach((x) => this.set.delete(x)); }
+  toggle(x, force) {
+    if (force === undefined) {
+      if (this.set.has(x)) this.set.delete(x); else this.set.add(x);
+    } else if (force) this.set.add(x); else this.set.delete(x);
+  }
+  contains(x) { return this.set.has(x); }
+}
+
+class FakeElement {
+  constructor(tag, id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    const svgNs = "http://www.w3.org/2000/svg";
+    const htmlNs = "http://www.w3.org/1999/xhtml";
+    this.namespaceURI = tag === "svg" ? svgNs : htmlNs;
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = {};
+    this.dataset = {};
+    this.classList = new FakeClassList();
+    this.listeners = {};
+    this.textContent = "";
+    this.value = "";
+    this.className = "";
+    this.open = false;
+    this.checked = false;
+    this.disabled = false;
+    this.isConnected = true;
+    this.style = {};
+  }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 ? (this.parentNode.children[i + 1] || null) : null;
+  }
+  get nextSibling() { return this.nextElementSibling; }
+  closest() { return null; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  prepend(...cs) { cs.forEach((c) => { c.parentNode = this; }); this.children.unshift(...cs); }
+  after(c) {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) { c.parentNode = this.parentNode; this.parentNode.children.splice(i + 1, 0, c); }
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) this.parentNode.children.splice(i, 1);
+    this.parentNode = null;
+  }
+  replaceChildren(...cs) {
+    this.children.forEach((c) => { c.parentNode = null; });
+    this.children = [];
+    cs.forEach((c) => this.appendChild(c));
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, payload = {}) {
+    const e = { target: this, preventDefault() {}, stopPropagation() {}, ...payload };
+    (this.listeners[ev] || []).forEach((fn) => fn(e));
+  }
+  focus() {}
+}
+
+const ids = [
+  "mode-badge", "sse-badge", "sse-text", "last-updated", "refresh-btn", "refresh-btn-label",
+  "theme-toggle-btn", "theme-icon-sun", "theme-icon-moon", "cmd-trigger-btn",
+  "toast-bar", "health-grid", "market-ticker", "runtime-input", "runtime-slider",
+  "runtime-slider-readout", "gpu-filter", "gpu-model-list", "gpu-quick-chips",
+  "active-filters", "count-filter", "max-cost-filter", "section-filter",
+  "apply-filter-btn", "reset-filter-btn", "kpi-live", "kpi-good-deals", "kpi-lowest",
+  "kpi-unranked", "kpi-reference", "kpi-intents", "live-count-badge", "live-subtitle",
+  "live-tbody", "unranked-section", "unranked-count-badge", "unranked-tbody",
+  "ref-section", "ref-count-badge", "ref-toggle-btn", "ref-body-wrap", "ref-tbody",
+  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu", "intent-count",
+  "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
+  "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
+  "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
+  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-results",
+  "trend-modal", "trend-title", "trend-subtitle", "trend-windows", "trend-close-btn",
+  "trend-summary", "trend-reasons", "trend-hover-readout", "trend-svg", "trend-note",
+  "trend-window-range", "trend-tbody"
+];
+const elements = Object.fromEntries(
+  ids.map((id) => [id, new FakeElement(id === "trend-svg" ? "svg" : "div", id)])
+);
+elements["runtime-input"].value = "120";
+elements["section-filter"].value = "all";
+elements["trend-modal"].classList.add("hidden");
+elements["compare-dock"].classList.add("hidden");
+elements["compare-drawer"].classList.add("hidden");
+elements["cmd-modal"].classList.add("hidden");
+
+const docEl = new FakeElement("html");
+const docListeners = {};
+const sortBtns = ["vram", "unit_price", "cost", "value"].map((k) => {
+  const b = new FakeElement("button");
+  b.dataset.sortKey = k;
+  return b;
+});
+const trendChips = [24, 72, 168, 720].map((h) => {
+  const c = new FakeElement("button");
+  c.dataset.hours = String(h);
+  return c;
+});
+const minuteChips = [60, 120].map((m) => {
+  const c = new FakeElement("button");
+  c.dataset.minutes = String(m);
+  return c;
+});
+
+const storage = new Map();
+const localStorage = {
+  getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+  setItem: (k, v) => storage.set(k, String(v)),
+};
+
+const document = {
+  hidden: false,
+  documentElement: docEl,
+  activeElement: null,
+  getElementById: (id) => elements[id] || null,
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === "#trend-windows .chip") return trendChips;
+    if (sel === ".chip[data-minutes]") return minuteChips;
+    if (sel === ".sort-btn") return sortBtns;
+    return [];
+  },
+  addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+};
+
+class FakeEventSource {
+  constructor() {}
+  addEventListener() {}
+  close() {}
+}
+
+let probedSource = null;
+const redSource = "b".repeat(64);
+const sampleOffers = {
+  runtime_minutes: 120,
+  live: [
+    {
+      source: "a".repeat(64), offer_id: "o-1", config_hash: "cfg-A", provider: "gpuhome",
+      product: "智川云", region: "华东", zone: "A区",
+      gpu_model_norm: "RTX 4090", gpu_count: 1, vram_gb: 24,
+      cpu: "16核 Xeon", ram_gb: 64, disk_gb: 100, driver: "550.90",
+      raw_price: "1.80", currency: "CNY", billing_type: "on_demand", price_basis: "per_gpu",
+      billing_granularity: 1, minimum_duration: 0, setup_time_estimate: 2,
+      effective_task_cost: "3.60", billed_minutes: 120, estimate_status: "exact",
+      disk_note: "含系统盘30G", extra_costs: { included_items: ["disk_cost"] },
+      access_mode: "PUBLIC", stock_level: "S3", price_level: "P2",
+      availability: "available", available_count: 2, count_unit: "machine",
+      ranked: true, evidence_live: true, reasons: [], version: 5,
+      fetched_at: "2026-12-25T00:00:00Z", stock_expires_at: "2099-01-01T00:00:00Z",
+      price_expires_at: "2099-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z",
+      deal: {
+        is_good_deal: true, badge_eligible: true, current_price: "1.800000", p20: "1.900000",
+        weighted_mean: "2.000000", query_coverage: "0.95", price_coverage: "0.95",
+        priced_seconds: 100000, reasons: [],
+      },
+    },
+    {
+      source: "a".repeat(64), offer_id: "o-2", config_hash: "cfg-B", provider: "aigalaxy",
+      product: "智星云", region: "上海",
+      gpu_model_norm: "A100", gpu_count: 2, vram_gb: 40,
+      cpu: "32核 EPYC", ram_gb: 128, disk_gb: 200, driver: "535.129",
+      raw_price: "2.75", currency: "CNY", billing_type: "on_demand", price_basis: "per_gpu",
+      billing_granularity: 5, minimum_duration: 0, setup_time_estimate: 0,
+      effective_task_cost: "11.00", billed_minutes: 120, estimate_status: "exact",
+      access_mode: "PUBLIC", stock_level: "S3", price_level: "P2", same_host: true,
+      availability: "available", available_count: 3, count_unit: "configuration",
+      ranked: true, evidence_live: true, reasons: [], version: 5,
+      fetched_at: "2026-12-25T00:00:00Z", stock_expires_at: "2099-01-01T00:00:00Z",
+      price_expires_at: "2099-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z",
+      deal: {
+        is_good_deal: true, badge_eligible: true, current_price: "5.500000", p20: "5.600000",
+        weighted_mean: "6.000000", query_coverage: "0.95", price_coverage: "0.95",
+        priced_seconds: 100000, reasons: [],
+      },
+    },
+  ],
+  unranked: [],
+  reference: [],
+};
+
+async function fetch(url, opts = {}) {
+  if (url === "/api/v1/health") {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        mode: "watch", mock: true,
+        providers: [
+          {
+            source: redSource, product: "矩池云", region: "北京", endpoint: "/api",
+            status: "red", auth_status: "public", consecutive_failures: 3,
+            success_rate_24h: "0.5", latency_p95: 320, data_age_seconds: 45,
+          },
+        ],
+        notifications: {
+          desktop: { enabled: true, reason: "ok" },
+          wechat: { enabled: false, reason: "missing_wechat_credentials" },
+        },
+      }),
+    };
+  }
+  if (url === "/api/v1/health/probe") {
+    probedSource = JSON.parse(opts.body).source;
+    return { ok: true, status: 200, json: async () => ({ status: "ok", version: 6 }) };
+  }
+  if (url.startsWith("/api/v1/offers")) {
+    return { ok: true, status: 200, json: async () => sampleOffers };
+  }
+  if (url.startsWith("/api/v1/intents")) {
+    return { ok: true, status: 200, json: async () => [] };
+  }
+  throw new Error("Unexpected URL: " + url);
+}
+
+const sandbox = {
+  document, localStorage,
+  window: { setTimeout, clearTimeout },
+  setTimeout, clearTimeout,
+  EventSource: FakeEventSource,
+  fetch, URL, URLSearchParams, Date, Math, Number, String, Array, Object,
+  Set, Map, JSON, Error, Promise, encodeURIComponent,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+
+function findNodes(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of root.children || []) findNodes(c, pred, out);
+  return out;
+}
+
+function collectText(root, out = []) {
+  if (!root) return out;
+  if (root.textContent) out.push(root.textContent);
+  for (const c of root.children || []) collectText(c, out);
+  return out;
+}
+
+(async () => {
+  await docListeners["DOMContentLoaded"][0]();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1. Theme toggle persists to localStorage and updates data-theme
+  if (docEl.getAttribute("data-theme") !== "light") throw new Error("Initial theme not light");
+  elements["theme-toggle-btn"].dispatch("click");
+  if (docEl.getAttribute("data-theme") !== "dark") throw new Error("Theme did not toggle dark");
+  if (storage.get("gpu_radar_theme") !== "dark") throw new Error("Theme not saved");
+
+  // 2. Red health card exposes manual probe button calling /api/v1/health/probe
+  const probeBtns = findNodes(
+    elements["health-grid"],
+    (n) => n.tagName === "BUTTON" && n.textContent === "人工探测"
+  );
+  if (probeBtns.length !== 1) throw new Error("Red probe button missing");
+  probeBtns[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (probedSource !== redSource) throw new Error("Probe did not call backend with source");
+
+  // 3. Market ticker shows real deviation (-10% vs 7-day weighted mean)
+  const tickerText = collectText(elements["market-ticker"]).join("|");
+  if (!tickerText.includes("RTX 4090") || !tickerText.includes("-10%")) {
+    throw new Error("Ticker missing real deviation: " + tickerText);
+  }
+
+  // 4. Multi-card P2-01 scope note rendered on 2-card A100 row
+  const liveText = collectText(elements["live-tbody"]).join("|");
+  if (!liveText.includes("整配置/时")) {
+    throw new Error("Multi-card scope label missing: " + liveText);
+  }
+
+  // 5. Clicking row expands inline hardware inspection drawer with real API fields
+  const rows = elements["live-tbody"].children;
+  rows[0].dispatch("click");
+  const detailRows = findNodes(elements["live-tbody"], (n) => n.className.includes("detail-row"));
+  if (detailRows.length !== 1) throw new Error("Hardware drawer did not expand");
+  const drawerText = collectText(detailRows[0]).join("|");
+  if (
+    !drawerText.includes("16核 Xeon") ||
+    !drawerText.includes("550.90") ||
+    !drawerText.includes("含系统盘30G")
+  ) {
+    throw new Error("Hardware drawer missing real fields: " + drawerText);
+  }
+
+  // 6. Selecting 2 checkboxes raises compare dock and computes exact decimal VRAM costs
+  const checks = findNodes(
+    elements["live-tbody"],
+    (n) => n.tagName === "INPUT" && n.className === "row-check"
+  );
+  if (checks.length !== 2) throw new Error("Expected 2 compare checkboxes");
+  checks[0].checked = true;
+  checks[0].dispatch("change");
+  checks[1].checked = true;
+  checks[1].dispatch("change");
+  if (elements["compare-dock"].classList.contains("hidden")) {
+    throw new Error("Compare dock did not rise");
+  }
+  elements["compare-open-btn"].dispatch("click");
+  const cmpText = collectText(elements["compare-body"]).join("|");
+  if (!cmpText.includes("¥0.075") || !cmpText.includes("¥0.06875") || !cmpText.includes("+¥7.40")) {
+    throw new Error("Compare drawer exact decimal mismatch: " + cmpText);
+  }
+  docListeners["keydown"][0]({ key: "Escape", preventDefault() {} });
+  if (!elements["compare-drawer"].classList.contains("hidden")) {
+    throw new Error("Compare drawer did not close on Escape");
+  }
+
+  // 7. Sorting by VRAM desc puts 2x40GB A100 first
+  sortBtns[0].dispatch("click");
+  const firstRowText = collectText(elements["live-tbody"].children[0]).join("|");
+  if (!firstRowText.includes("A100")) throw new Error("VRAM desc sort failed: " + firstRowText);
+
+  // 8. Command palette opens on '/' and populates matches
+  docListeners["keydown"][0]({ key: "/", preventDefault() {} });
+  if (elements["cmd-modal"].classList.contains("hidden")) {
+    throw new Error("Cmd palette did not open on /");
+  }
+  const cmdText = collectText(elements["cmd-results"]).join("|");
+  if (!cmdText.includes("RTX 4090") || !cmdText.includes("智川云")) {
+    throw new Error("Cmd palette missing items: " + cmdText);
+  }
+
+  process.stdout.write("V03_OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(  # noqa: S603
+        [node, "-e", harness, str(STATIC_DIR / "app.js")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node v0.3 harness failed: {proc.stderr}"
+    assert proc.stdout.strip() == "V03_OK"

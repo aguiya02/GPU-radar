@@ -3,14 +3,20 @@
 (() => {
   const PROVIDER_NAMES = {
     matpool: "矩池云",
+    matpool_gpu: "矩池云",
     compshare: "优云智算",
+    compshare_gpu: "优云智算",
     aliyun: "阿里云 ECS",
     tencent: "腾讯云 CVM",
     autodl: "AutoDL",
     gpuhome: "智川云",
+    gpuhome_gpu: "智川云",
     aigalaxy: "智星云",
+    aigalaxy_gpu: "智星云",
     xiangongyun: "仙宫云",
+    xiangongyun_gpu: "仙宫云",
     mock: "Mock 演练源",
+    "mock-gpu": "Mock 演练源",
   };
 
   const REASON_LABELS = {
@@ -33,6 +39,8 @@
 
   const MAX_KNOWN_MODELS = 200;
   const RENDER_BATCH_SIZE = 80;
+  const MAX_COMPARE_ITEMS = 4;
+  const THEME_STORAGE_KEY = "gpu_radar_theme";
 
   const NOTIFY_REASON_LABELS = {
     missing_wechat_credentials: "未配齐微信凭据",
@@ -54,11 +62,18 @@
     amount_range: "总价超出可表示范围",
   };
 
+  const EXTRA_ITEM_LABELS = {
+    disk_cost: "磁盘费",
+    network_cost: "网络流量费",
+    image_cost: "镜像费",
+    one_off_cost: "一次性费用",
+  };
+
   const STATUS_META = {
-    green: { label: "绿灯 · 正常", cls: "pill-ok" },
-    yellow: { label: "黄灯 · 退避/过期", cls: "pill-warn" },
-    red: { label: "红灯 · 暂停", cls: "pill-bad" },
-    gray: { label: "灰灯 · 未就绪", cls: "pill-muted" },
+    green: { label: "正常", cls: "pill-ok", dot: "status-dot-green" },
+    yellow: { label: "退避/过期", cls: "pill-warn", dot: "status-dot-yellow" },
+    red: { label: "暂停", cls: "pill-bad", dot: "status-dot-red" },
+    gray: { label: "未就绪", cls: "pill-muted", dot: "status-dot-gray" },
   };
 
   const DEAL_REASON_LABELS = {
@@ -72,17 +87,38 @@
     above_p20: "当前价高于 P20 门槛",
   };
 
+  const COUNT_UNIT_LABELS = {
+    gpu: "卡",
+    machine: "台",
+    configuration: "套",
+  };
+
   const state = {
+    theme: "light",
     runtimeMinutes: 120,
     gpuModel: "",
     gpuCount: "",
     maxCost: "",
     section: "all",
+    providerFilter: "",
+    sortKey: "cost",
+    sortDir: "asc",
     refExpanded: false,
     lastRefCount: 0,
     knownModels: new Set(),
+    knownProviders: new Set(),
+    tickerPool: [],
+    lastOffersData: null,
+    expandedKeys: new Set(),
+    compareOrder: [],
+    compareMap: new Map(),
+    compareOpen: false,
+    cmdOpen: false,
+    cmdIndex: 0,
+    cmdItems: [],
     eventSource: null,
     refreshTimer: null,
+    sliderTimer: null,
     expiryTimer: null,
     trend: {
       open: false,
@@ -118,6 +154,156 @@
     }
   }
 
+  function offerKey(offer) {
+    return `${offer.source || ""}|${offer.offer_id || ""}|${offer.config_hash || ""}`;
+  }
+
+  /* -------- Exact Decimal Arithmetic (BigInt, zero float drift) -------- */
+
+  function pow10(n) {
+    let result = 1n;
+    for (let i = 0; i < n; i++) result *= 10n;
+    return result;
+  }
+
+  function parseDecimal(raw) {
+    if (raw === null || raw === undefined || raw === "") return null;
+    const str = String(raw).trim();
+    const match = /^([+-])?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(str);
+    if (!match) return null;
+    const sign = match[1] === "-" ? -1n : 1n;
+    const whole = match[2];
+    const frac = match[3] || "";
+    const exp = Number(match[4] || 0);
+    if (!Number.isSafeInteger(exp) || Math.abs(exp) > 60) return null;
+    const digits = whole + frac;
+    const rawScale = frac.length - exp;
+    if (rawScale >= 0) {
+      return { num: sign * BigInt(digits), scale: rawScale };
+    }
+    return { num: sign * BigInt(digits) * pow10(-rawScale), scale: 0 };
+  }
+
+  function alignDecimals(a, b) {
+    const scale = Math.max(a.scale, b.scale);
+    const na = a.num * pow10(scale - a.scale);
+    const nb = b.num * pow10(scale - b.scale);
+    return { na, nb, scale };
+  }
+
+  function compareDecimal(rawA, rawB) {
+    const a = parseDecimal(rawA);
+    const b = parseDecimal(rawB);
+    if (!a && !b) return 0;
+    if (!a) return 1;
+    if (!b) return -1;
+    const { na, nb } = alignDecimals(a, b);
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    return 0;
+  }
+
+  function decimalToString(num, scale) {
+    const neg = num < 0n;
+    const abs = neg ? -num : num;
+    const str = abs.toString();
+    if (scale <= 0) return (neg ? "-" : "") + str;
+    const padded = str.padStart(scale + 1, "0");
+    const split = padded.length - scale;
+    const whole = padded.slice(0, split);
+    const frac = padded.slice(split).replace(/0+$/, "");
+    return (neg ? "-" : "") + (frac ? `${whole}.${frac}` : whole);
+  }
+
+  function subDecimal(rawA, rawB) {
+    const a = parseDecimal(rawA);
+    const b = parseDecimal(rawB);
+    if (!a || !b) return null;
+    const { na, nb, scale } = alignDecimals(a, b);
+    return decimalToString(na - nb, scale);
+  }
+
+  function divDecimal(rawA, rawB, precision = 6) {
+    const a = parseDecimal(rawA);
+    const b = parseDecimal(rawB);
+    if (!a || !b || b.num === 0n) return null;
+    const { na, nb } = alignDecimals(a, b);
+    const neg = (na < 0n) !== (nb < 0n);
+    const absA = na < 0n ? -na : na;
+    const absB = nb < 0n ? -nb : nb;
+    const factor = pow10(precision);
+    const scaled = absA * factor;
+    let q = scaled / absB;
+    const rem = scaled % absB;
+    if (rem * 2n >= absB) q += 1n;
+    return decimalToString(neg && q !== 0n ? -q : q, precision);
+  }
+
+  function pctDeviationDecimal(currentRaw, meanRaw) {
+    const cur = parseDecimal(currentRaw);
+    const mean = parseDecimal(meanRaw);
+    if (!cur || !mean || mean.num <= 0n) return null;
+    const diff = subDecimal(currentRaw, meanRaw);
+    if (diff === null) return null;
+    const ratioStr = divDecimal(diff, meanRaw, 5);
+    if (ratioStr === null) return null;
+    const ratioDec = parseDecimal(ratioStr);
+    if (!ratioDec) return null;
+    // Multiply by 100 and round to 1 decimal place
+    const pctRaw = divDecimal(
+      decimalToString(ratioDec.num * 100n, ratioDec.scale),
+      "1",
+      1
+    );
+    if (pctRaw === null) return null;
+    const parsedPct = parseDecimal(pctRaw);
+    if (!parsedPct) return null;
+    if (parsedPct.num === 0n) {
+      return { sign: "0", text: "持平均价", isLower: false, isHigher: false };
+    }
+    const isLower = parsedPct.num < 0n;
+    const prefix = isLower ? "" : "+";
+    return {
+      sign: isLower ? "-" : "+",
+      text: `${prefix}${pctRaw}%`,
+      isLower,
+      isHigher: !isLower,
+    };
+  }
+
+  function perGpuHourlyDecimal(offer) {
+    if (!offer || offer.price_basis === "package") return null;
+    if (offer.raw_price === null || offer.raw_price === undefined) return null;
+    if (offer.price_basis === "per_gpu") return String(offer.raw_price);
+    if (offer.price_basis === "per_machine" && offer.gpu_count > 0) {
+      return divDecimal(offer.raw_price, String(offer.gpu_count), 6);
+    }
+    return null;
+  }
+
+  function perGbVramHourlyDecimal(offer) {
+    const gpuHourly = perGpuHourlyDecimal(offer);
+    if (!gpuHourly || !offer.vram_gb || offer.vram_gb <= 0) return null;
+    return divDecimal(gpuHourly, String(offer.vram_gb), 6);
+  }
+
+  function perGbTaskCostDecimal(offer) {
+    if (
+      !offer ||
+      offer.effective_task_cost === null ||
+      offer.effective_task_cost === undefined ||
+      !offer.vram_gb ||
+      offer.vram_gb <= 0 ||
+      !offer.gpu_count ||
+      offer.gpu_count <= 0
+    ) {
+      return null;
+    }
+    return divDecimal(offer.effective_task_cost, String(offer.vram_gb * offer.gpu_count), 6);
+  }
+
+  /* -------- Formatting Helpers -------- */
+
   function formatYuan(value, currency = "CNY") {
     if (value === null || value === undefined || value === "") return "未知";
     const raw = String(value);
@@ -132,6 +318,13 @@
     const fraction = ("0".repeat(Math.max(0, -point)) + digits.slice(Math.max(0, point))).replace(/0+$/, "");
     const places = Math.max(6, fraction.search(/[1-9]/) + 1);
     return prefix + whole + "." + fraction.padEnd(2, "0").slice(0, places) + (fraction.length > places ? "…" : "");
+  }
+
+  function formatCompactYuan(value, currency = "CNY") {
+    if (value === null || value === undefined || value === "") return "-";
+    const raw = String(value);
+    if (raw.startsWith("-")) return "-" + formatYuan(raw.slice(1), currency);
+    return formatYuan(raw, currency);
   }
 
   function unitPrice(offer) {
@@ -155,13 +348,6 @@
     const limits = [offer.stock_expires_at, offer.price_expires_at];
     if (offer.expires_at != null) limits.push(offer.expires_at);
     return Math.min(...limits.map(value => Date.parse(value)));
-  }
-
-  function formatLocalTime(iso) {
-    if (!iso) return "-";
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return String(iso);
-    return date.toLocaleTimeString("zh-CN", { hour12: false });
   }
 
   function formatRemaining(iso) {
@@ -200,6 +386,16 @@
     return `${text}小时`;
   }
 
+  function formatMinutesShort(minutes) {
+    if (minutes % 60 === 0 && minutes >= 60) {
+      return `${minutes / 60}h · ${minutes}m`;
+    }
+    if (minutes > 60) {
+      return `${Math.floor(minutes / 60)}h${minutes % 60}m · ${minutes}m`;
+    }
+    return `${minutes}m`;
+  }
+
   function formatDateTime(iso, short = false) {
     if (!iso) return "-";
     const d = new Date(iso);
@@ -229,13 +425,17 @@
     return unit === "cny_per_package" ? "元/套餐" : "元/小时";
   }
 
+  function providerLabel(provider) {
+    return PROVIDER_NAMES[provider] || provider || "未知平台";
+  }
+
   function offerDisplayTitle(offer) {
-    const provider = PROVIDER_NAMES[offer.provider] || offer.provider;
-    return `${provider} · ${offer.region} · ${offer.gpu_model_norm} × ${offer.gpu_count}`;
+    return `${providerLabel(offer.provider)} · ${offer.region} · ${offer.gpu_model_norm} × ${offer.gpu_count}`;
   }
 
   function showToast(text, kind = "info") {
     const bar = el("toast-bar");
+    if (!bar) return;
     const toast = node("div", `toast ${kind === "hit" ? "toast-hit" : kind === "err" ? "toast-err" : ""}`);
     toast.appendChild(node("span", "", text));
     const closeBtn = node("button", "btn btn-ghost btn-xs", "关闭");
@@ -250,6 +450,122 @@
       if (toast.isConnected) toast.remove();
     }, 8000);
   }
+
+  /* -------- Theme Management (Light / Dark + SVG Sync) -------- */
+
+  function readSavedTheme() {
+    try {
+      if (typeof localStorage !== "undefined") {
+        const saved = localStorage.getItem(THEME_STORAGE_KEY);
+        if (saved === "light" || saved === "dark") return saved;
+      }
+    } catch {
+      // Ignore storage access restriction
+    }
+    try {
+      if (typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+        return "dark";
+      }
+    } catch {
+      // Ignore matchMedia absence
+    }
+    return "light";
+  }
+
+  function applyTheme(theme, persist = true) {
+    state.theme = theme === "dark" ? "dark" : "light";
+    if (document.documentElement && typeof document.documentElement.setAttribute === "function") {
+      document.documentElement.setAttribute("data-theme", state.theme);
+    }
+    const sun = el("theme-icon-sun");
+    const moon = el("theme-icon-moon");
+    const btn = el("theme-toggle-btn");
+    if (sun && moon) {
+      sun.classList.toggle("hidden", state.theme === "dark");
+      moon.classList.toggle("hidden", state.theme === "light");
+    }
+    if (btn) {
+      const label = state.theme === "dark" ? "切换至浅色主题" : "切换至暗黑主题";
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+    }
+    if (persist) {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(THEME_STORAGE_KEY, state.theme);
+        }
+      } catch {
+        // Ignore storage error
+      }
+    }
+    if (state.trend.open && state.trend.renderedData) {
+      renderTrendSvg(state.trend.renderedData);
+    }
+  }
+
+  function getSvgTheme() {
+    const isDark = state.theme === "dark";
+    const fallback = isDark
+      ? {
+          bg: "#0f1218",
+          grid: "#222733",
+          axis: "#8d96a8",
+          axisLine: "#444d61",
+          gap: "#181c26",
+          line: "#ff6a2b",
+          mean: "#9aa3b5",
+          p20: "#34d399",
+          trackBg: "#181c26",
+          trackBorder: "#323949",
+          dotStroke: "#0f1218",
+          greenSolid: "#10b981",
+          yellowSolid: "#f59e0b",
+          redSolid: "#ef4444",
+        }
+      : {
+          bg: "#ffffff",
+          grid: "#e4e4e7",
+          axis: "#71717a",
+          axisLine: "#a1a1aa",
+          gap: "#f4f4f5",
+          line: "#ff4f00",
+          mean: "#52525b",
+          p20: "#059669",
+          trackBg: "#f4f4f5",
+          trackBorder: "#d4d4d8",
+          dotStroke: "#ffffff",
+          greenSolid: "#10b981",
+          yellowSolid: "#f59e0b",
+          redSolid: "#ef4444",
+        };
+    try {
+      if (typeof window.getComputedStyle === "function" && document.documentElement) {
+        const cs = window.getComputedStyle(document.documentElement);
+        const pick = (name, def) => (cs.getPropertyValue(name) || "").trim() || def;
+        return {
+          bg: pick("--svg-bg", fallback.bg),
+          grid: pick("--svg-grid", fallback.grid),
+          axis: pick("--svg-axis", fallback.axis),
+          axisLine: pick("--svg-axis-line", fallback.axisLine),
+          gap: pick("--svg-gap", fallback.gap),
+          line: pick("--svg-line", fallback.line),
+          mean: pick("--svg-mean", fallback.mean),
+          p20: pick("--svg-p20", fallback.p20),
+          trackBg: pick("--svg-track-bg", fallback.trackBg),
+          trackBorder: pick("--svg-track-border", fallback.trackBorder),
+          dotStroke: pick("--svg-dot-stroke", fallback.dotStroke),
+          greenSolid: pick("--green-solid", fallback.greenSolid),
+          yellowSolid: pick("--yellow-solid", fallback.yellowSolid),
+          redSolid: pick("--red-solid", fallback.redSolid),
+        };
+      }
+    } catch {
+      // Fallback for synthetic DOM
+    }
+    return fallback;
+  }
+
+  /* -------- HTTP & API -------- */
 
   async function apiJson(path, options = {}) {
     const resp = await fetch(path, {
@@ -272,6 +588,7 @@
 
   function updateDatalist() {
     const list = el("gpu-model-list");
+    if (!list) return;
     list.replaceChildren();
     Array.from(state.knownModels)
       .sort((a, b) => a.localeCompare(b))
@@ -282,36 +599,191 @@
       });
   }
 
+  function renderQuickModelChips() {
+    const wrap = el("gpu-quick-chips");
+    if (!wrap) return;
+    wrap.replaceChildren();
+
+    const freq = new Map();
+    for (const offer of state.tickerPool) {
+      if (!offer.gpu_model_norm) continue;
+      freq.set(offer.gpu_model_norm, (freq.get(offer.gpu_model_norm) || 0) + 1);
+    }
+    const ordered = Array.from(state.knownModels).sort((a, b) => {
+      const diff = (freq.get(b) || 0) - (freq.get(a) || 0);
+      return diff !== 0 ? diff : a.localeCompare(b);
+    });
+    const top = ordered.slice(0, 8);
+    if (!top.length) {
+      wrap.appendChild(node("span", "panel-hint", "加载后自动汇总"));
+      return;
+    }
+    top.forEach((model) => {
+      const active = state.gpuModel.toLowerCase() === model.toLowerCase();
+      const btn = node("button", `quick-chip ${active ? "active" : ""}`, model);
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        const filterInput = el("gpu-filter");
+        if (filterInput) {
+          filterInput.value = active ? "" : model;
+        }
+        applyFilters();
+      });
+      wrap.appendChild(btn);
+    });
+  }
+
+  function renderActiveFilterTags() {
+    const box = el("active-filters");
+    if (!box) return;
+    box.replaceChildren();
+    const tags = [];
+    if (state.runtimeMinutes !== 120) {
+      tags.push({
+        label: `时长 ${formatMinutesShort(state.runtimeMinutes)}`,
+        clear: () => {
+          el("runtime-input").value = "120";
+          applyFilters();
+        },
+      });
+    }
+    if (state.gpuModel) {
+      tags.push({
+        label: `卡型 ${state.gpuModel}`,
+        clear: () => {
+          el("gpu-filter").value = "";
+          applyFilters();
+        },
+      });
+    }
+    if (state.gpuCount) {
+      tags.push({
+        label: `卡数 ${state.gpuCount}`,
+        clear: () => {
+          el("count-filter").value = "";
+          applyFilters();
+        },
+      });
+    }
+    if (state.maxCost) {
+      tags.push({
+        label: `预算 ≤ ¥${state.maxCost}`,
+        clear: () => {
+          el("max-cost-filter").value = "";
+          applyFilters();
+        },
+      });
+    }
+    if (state.section && state.section !== "all") {
+      tags.push({
+        label: state.section === "live" ? "仅实时有货" : "仅参考区",
+        clear: () => {
+          el("section-filter").value = "all";
+          applyFilters();
+        },
+      });
+    }
+    if (state.providerFilter) {
+      tags.push({
+        label: `平台 ${providerLabel(state.providerFilter)}`,
+        clear: () => {
+          state.providerFilter = "";
+          if (state.lastOffersData) renderOffers(state.lastOffersData);
+        },
+      });
+    }
+
+    if (!tags.length) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    tags.forEach((t) => {
+      const chip = node("span", "active-tag");
+      chip.appendChild(node("span", "", t.label));
+      const closeBtn = node("button", "active-tag-close", "×");
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", `清除筛选 ${t.label}`);
+      closeBtn.addEventListener("click", t.clear);
+      chip.appendChild(closeBtn);
+      box.appendChild(chip);
+    });
+  }
+
+  /* -------- Notifications & Health Strip -------- */
+
   function renderNotificationHint(notifications) {
     const hint = el("notify-status-hint");
+    const note = el("notify-dnd-note");
     if (!hint) return;
     if (!notifications || typeof notifications !== "object") {
       hint.textContent = "通知状态未知";
+      hint.className = "notify-pill";
       return;
     }
     const desktop = notifications.desktop || {};
     const wechat = notifications.wechat || {};
     if (desktop.enabled && wechat.enabled) {
-      hint.textContent = "桌面 + 微信双通道就绪";
+      hint.textContent = "桌面 + 微信就绪";
+      hint.className = "notify-pill ready";
+      const tip = "命中后双通道自动受理投递；若本机开启系统勿扰模式，桌面弹窗将被系统静默收纳，微信推送不受影响。";
+      hint.title = tip;
+      if (note) note.textContent = tip;
     } else if (wechat.enabled) {
       const reason = NOTIFY_REASON_LABELS[desktop.reason] || "桌面已关闭";
-      hint.textContent = `仅微信通道就绪（${reason}）`;
+      hint.textContent = "仅微信就绪";
+      hint.className = "notify-pill ready";
+      const tip = `微信通道已受理投递（${reason}）。`;
+      hint.title = tip;
+      if (note) note.textContent = tip;
     } else if (desktop.enabled) {
-      hint.textContent = "仅桌面通道就绪";
+      hint.textContent = "仅桌面弹窗";
+      hint.className = "notify-pill ready";
+      const tip = "桌面通知由操作系统受理；若开启 Windows 勿扰模式，横幅可能不主动弹出，请在通知中心查收。";
+      hint.title = tip;
+      if (note) note.textContent = tip;
     } else {
       const reason = NOTIFY_REASON_LABELS[wechat.reason] || "未配置通知通道";
-      hint.textContent = `通知已关闭（${reason}）`;
+      hint.textContent = "通知关闭";
+      hint.className = "notify-pill warn";
+      const tip = `当前仅在页面实时事件流与顶部提醒条展示命中（${reason}）。`;
+      hint.title = tip;
+      if (note) note.textContent = tip;
+    }
+  }
+
+  async function triggerHealthProbe(source, btn) {
+    if (!source) return;
+    btn.disabled = true;
+    btn.textContent = "探测中...";
+    try {
+      const res = await apiJson("/api/v1/health/probe", {
+        method: "POST",
+        body: JSON.stringify({ source, credentials_updated: false }),
+      });
+      await loadAll();
+      showToast(`人工探测完成：${res.status || "ok"}${res.version ? ` v${res.version}` : ""}`);
+    } catch (err) {
+      showToast(`人工探测失败：${err.message}`, "err");
+    } finally {
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = "人工探测";
+      }
     }
   }
 
   function renderHealth(data) {
     renderNotificationHint(data.notifications);
     const modeBadge = el("mode-badge");
-    const modeText = data.mock ? `${data.mode} · Mock 演练` : `${data.mode} · 实机只读`;
-    modeBadge.textContent = modeText;
-    modeBadge.className = `pill ${data.mock ? "pill-muted" : "pill-live"}`;
+    if (modeBadge) {
+      const modeText = data.mock ? `${data.mode} · Mock 演练` : `${data.mode} · 实机只读`;
+      modeBadge.textContent = modeText;
+      modeBadge.className = `pill ${data.mock ? "pill-muted" : "pill-live"}`;
+    }
 
     const grid = el("health-grid");
+    if (!grid) return;
     grid.replaceChildren();
     const providers = Array.isArray(data.providers) ? data.providers : [];
     if (!providers.length) {
@@ -321,75 +793,176 @@
 
     providers.forEach((item) => {
       const meta = STATUS_META[item.status] || STATUS_META.gray;
-      const card = node("div", "health-card");
-
-      const top = node("div", "health-top");
-      const title = `${item.product} · ${item.region}`;
-      top.appendChild(node("span", "health-name", title));
-      const badge = node("span", `pill ${meta.cls}`);
-      badge.appendChild(node("span", "dot"));
-      badge.appendChild(document.createTextNode(meta.label));
-      top.appendChild(badge);
-      card.appendChild(top);
+      const card = node(
+        "div",
+        `health-card ${item.status === "red" ? "is-red" : item.status === "yellow" ? "is-yellow" : ""}`
+      );
 
       const rate =
         item.success_rate_24h !== null && item.success_rate_24h !== undefined
-          ? `${(Number(item.success_rate_24h) * 100).toFixed(1)}%`
+          ? `${(Number(item.success_rate_24h) * 100).toFixed(0)}%`
           : "-";
       const latency = item.latency_p95 !== null && item.latency_p95 !== undefined ? `${item.latency_p95}ms` : "-";
       const age = item.data_age_seconds !== null && item.data_age_seconds !== undefined ? `${item.data_age_seconds}s` : "-";
+      card.title = `${item.product} (${item.region}) · 24h成功率 ${rate} · P95 ${latency} · 数据龄 ${age} · 连败 ${item.consecutive_failures} · 鉴权 ${item.auth_status} · ${item.endpoint}`;
+
+      const top = node("div", "health-top");
+      const nameWrap = node("span", "health-name-wrap");
+      nameWrap.appendChild(node("span", `status-dot ${meta.dot}`));
+      nameWrap.appendChild(node("span", "health-name", providerLabel(item.product)));
+      top.appendChild(nameWrap);
+
+      if (item.status === "red" && item.source) {
+        const probeBtn = node("button", "btn btn-probe", "人工探测");
+        probeBtn.type = "button";
+        probeBtn.addEventListener("click", () => triggerHealthProbe(item.source, probeBtn));
+        top.appendChild(probeBtn);
+      } else {
+        top.appendChild(node("span", `pill ${meta.cls}`, meta.label));
+      }
+      card.appendChild(top);
 
       const metrics = node("div", "health-metrics num");
-      metrics.appendChild(node("span", "", `24h成功率 ${rate}`));
-      metrics.appendChild(node("span", "", `P95 ${latency}`));
-      metrics.appendChild(node("span", "", `数据龄 ${age}`));
-      metrics.appendChild(node("span", "", `连败 ${item.consecutive_failures}`));
+      metrics.appendChild(node("span", "", latency));
+      metrics.appendChild(
+        node(
+          "span",
+          "",
+          item.consecutive_failures > 0 ? `连败 ${item.consecutive_failures}` : `${rate} · ${age}`
+        )
+      );
       card.appendChild(metrics);
-
-      const sub = node("div", "cell-sub", `端点 ${item.endpoint} · 鉴权 ${item.auth_status}`);
-      card.appendChild(sub);
       grid.appendChild(card);
     });
   }
 
+  /* -------- Market Pulse Ticker (Real Aggregated Live Offers) -------- */
+
+  function renderMarketTicker(pool) {
+    const box = el("market-ticker");
+    if (!box) return;
+    box.replaceChildren();
+    if (!pool.length) {
+      box.appendChild(node("div", "empty-inline", "当前实时榜暂无可聚合的在售卡型"));
+      return;
+    }
+
+    const groups = new Map();
+    for (const offer of pool) {
+      const model = offer.gpu_model_norm;
+      if (!model) continue;
+      let entry = groups.get(model);
+      if (!entry) {
+        entry = { model, count: 0, best: offer };
+        groups.set(model, entry);
+      }
+      entry.count += 1;
+      if (compareDecimal(offer.effective_task_cost, entry.best.effective_task_cost) < 0) {
+        entry.best = offer;
+      }
+    }
+
+    const top4 = Array.from(groups.values())
+      .sort((a, b) => {
+        if (b.count !== a.count) return b.count - a.count;
+        return compareDecimal(a.best.effective_task_cost, b.best.effective_task_cost);
+      })
+      .slice(0, 4);
+
+    top4.forEach((group) => {
+      const offer = group.best;
+      const isActive = state.gpuModel.toLowerCase() === group.model.toLowerCase();
+      const card = node("button", `ticker-card ${isActive ? "active" : ""}`);
+      card.type = "button";
+      card.addEventListener("click", () => {
+        const filterInput = el("gpu-filter");
+        if (filterInput) {
+          filterInput.value = isActive ? "" : group.model;
+        }
+        applyFilters();
+      });
+
+      const top = node("div", "ticker-top");
+      top.appendChild(node("span", "ticker-model", group.model));
+      top.appendChild(node("span", "ticker-count num", `${group.count} 条`));
+      card.appendChild(top);
+
+      const priceRow = node("div", "ticker-price-row num");
+      priceRow.appendChild(node("span", "ticker-unit", unitPrice(offer)));
+      priceRow.appendChild(node("span", "ticker-total", formatYuan(offer.effective_task_cost)));
+      card.appendChild(priceRow);
+
+      const deal = offer.deal;
+      let deltaText = `${providerLabel(offer.provider)} · ${offer.region}`;
+      let deltaCls = "ticker-delta";
+      if (
+        deal &&
+        offer.ranked === true &&
+        offer.evidence_live !== false &&
+        deal.badge_eligible !== false &&
+        deal.current_price &&
+        deal.weighted_mean
+      ) {
+        const dev = pctDeviationDecimal(deal.current_price, deal.weighted_mean);
+        if (dev && (dev.isLower || dev.isHigher)) {
+          deltaText = `${dev.text} 较7日均价`;
+          deltaCls += dev.isLower ? " down" : " up";
+        }
+      }
+      card.appendChild(node("div", `${deltaCls} num`, deltaText));
+      box.appendChild(card);
+    });
+  }
+
+  /* -------- Offer Table Cell Builders -------- */
+
   function buildSpecCell(offer) {
     const td = document.createElement("td");
-    td.appendChild(node("div", "cell-main", `${offer.gpu_model_norm} × ${offer.gpu_count}`));
+    td.setAttribute("data-label", "GPU 规格");
+    td.appendChild(node("div", "cell-main num", `${offer.gpu_model_norm} × ${offer.gpu_count}`));
     const parts = [];
-    if (offer.vram_gb) parts.push(`${offer.vram_gb}GB 显存`);
-    if (offer.driver) parts.push(`驱动 ${offer.driver}`);
+    if (offer.vram_gb) parts.push(`${offer.vram_gb}GB`);
     if (offer.available_count !== null && offer.available_count !== undefined) {
-      parts.push(`余 ${offer.available_count} ${offer.count_unit || ""}`.trim());
+      const unitTxt = COUNT_UNIT_LABELS[offer.count_unit] || offer.count_unit || "";
+      parts.push(`余 ${offer.available_count}${unitTxt}`);
     }
     if (offer.same_host === true && offer.gpu_count > 1) parts.push("同机");
-    td.appendChild(node("div", "cell-sub", parts.join(" · ") || "基础规格"));
+    if (parts.length) {
+      td.appendChild(node("div", "cell-sub num", parts.join(" · ")));
+    }
     return td;
   }
 
   function buildProviderCell(offer) {
     const td = document.createElement("td");
-    const label = PROVIDER_NAMES[offer.provider] || offer.provider;
-    td.appendChild(node("div", "cell-main", `${label} · ${offer.region}`));
+    td.setAttribute("data-label", "平台 / 区域");
+    td.appendChild(node("div", "cell-main", `${providerLabel(offer.provider)} · ${offer.region}`));
     const deadline = expiry(offer);
-    const meta = [offer.product, `v${offer.version}`, formatRemaining(Number.isFinite(deadline) ? deadline : null)].join(" · ");
-    td.appendChild(node("div", "cell-sub num", meta));
+    const rem = formatRemaining(Number.isFinite(deadline) ? deadline : null);
+    td.appendChild(node("div", "cell-sub num", rem));
+    td.title = `${offer.product} · v${offer.version} · ${rem}`;
     return td;
   }
 
-  function buildEvidenceCell(offer) {
+  function buildEvidenceCell(offer, showAvailabilitySub = false) {
     const td = document.createElement("td");
+    td.setAttribute("data-label", "三维证据");
     const row = node("div", "tag-row");
-    row.appendChild(node("span", "tag", offer.access_mode));
-    row.appendChild(node("span", `tag ${["S2", "S3", "S4"].includes(offer.stock_level) ? "tag-ok" : "tag-warn"}`, offer.stock_level));
-    row.appendChild(node("span", `tag ${["P2", "P3"].includes(offer.price_level) ? "tag-ok" : "tag-warn"}`, offer.price_level));
+    row.appendChild(node("span", `tag num ${["S2", "S3", "S4"].includes(offer.stock_level) ? "tag-ok" : "tag-warn"}`, offer.stock_level));
+    row.appendChild(node("span", `tag num ${["P2", "P3"].includes(offer.price_level) ? "tag-ok" : "tag-warn"}`, offer.price_level));
+    if (offer.access_mode && offer.access_mode !== "PUBLIC") {
+      row.appendChild(node("span", "tag num", offer.access_mode));
+    }
     td.appendChild(row);
-    const availText =
-      offer.availability === "available"
-        ? "确认有货"
-        : offer.availability === "unavailable"
-          ? "暂无余量"
-          : "状态未知";
-    td.appendChild(node("div", "cell-sub", availText));
+    if (showAvailabilitySub) {
+      const availText =
+        offer.availability === "available"
+          ? "确认有货"
+          : offer.availability === "unavailable"
+            ? "暂无余量"
+            : "状态未知";
+      td.appendChild(node("div", "cell-sub", availText));
+    }
     return td;
   }
 
@@ -399,6 +972,40 @@
       meta.appendChild(node("span", "deal-meta-part", text));
     });
     return meta;
+  }
+
+  function buildPricePositionBar(deal) {
+    const cur = Number(deal.current_price);
+    const mean = Number(deal.weighted_mean);
+    const p20 = deal.p20 !== null && deal.p20 !== undefined ? Number(deal.p20) : null;
+    if (!Number.isFinite(cur) || !Number.isFinite(mean) || mean <= 0) return null;
+    const pts = [cur, mean];
+    if (p20 !== null && Number.isFinite(p20)) pts.push(p20);
+    const lo = Math.min(...pts) * 0.92;
+    const hi = Math.max(...pts) * 1.08;
+    const span = Math.max(1e-9, hi - lo);
+    const pct = (v) => `${Math.max(2, Math.min(98, ((v - lo) / span) * 100)).toFixed(1)}%`;
+
+    const bar = node("div", "pos-bar");
+    if (p20 !== null && Number.isFinite(p20)) {
+      const p20Fill = node("span", "pos-bar-p20");
+      p20Fill.style.width = pct(p20);
+      bar.appendChild(p20Fill);
+    }
+    const meanTick = node("span", "pos-bar-mean");
+    meanTick.style.left = pct(mean);
+    bar.appendChild(meanTick);
+
+    const curDot = node("span", `pos-bar-cur ${deal.is_good_deal ? "is-good" : ""}`);
+    curDot.style.left = pct(cur);
+    bar.appendChild(curDot);
+    return bar;
+  }
+
+  function dealScopeNote(offer) {
+    if (offer.price_basis === "package") return "每套餐";
+    if (offer.gpu_count > 1) return "整配置/时";
+    return "";
   }
 
   function buildDealInline(offer, allowGoodBadge) {
@@ -412,53 +1019,74 @@
         offer.evidence_live !== false &&
         deal.badge_eligible !== false
     );
+    const scopeNote = dealScopeNote(offer);
+
+    const badgeRow = node("div", "deal-badge-row");
+    const dev =
+      badgeAllowed && deal.current_price && deal.weighted_mean
+        ? pctDeviationDecimal(deal.current_price, deal.weighted_mean)
+        : null;
 
     if (badgeAllowed && deal.is_good_deal) {
-      box.appendChild(node("span", "deal-badge deal-badge-good", "近 7 天好价"));
-      box.appendChild(
-        buildDealMeta(`≤ P20 ${formatYuan(deal.p20)}`, `均价 ${formatYuan(deal.weighted_mean)}`)
-      );
+      badgeRow.appendChild(node("span", "deal-badge deal-badge-good", "近 7 天好价"));
+      if (scopeNote) badgeRow.appendChild(node("span", "deal-scope-tag", scopeNote));
+      if (dev && dev.isLower) {
+        badgeRow.appendChild(node("span", "deal-delta deal-delta-good num", dev.text));
+      }
+      box.appendChild(badgeRow);
+      const posBar = buildPricePositionBar(deal);
+      if (posBar) box.appendChild(posBar);
+      box.title = `P20 ${formatYuan(deal.p20)} · 7日均价 ${formatYuan(deal.weighted_mean)} · 覆盖 ${formatPercent(deal.query_coverage)}`;
       return box;
     }
 
     if (badgeAllowed && reasons.length === 1 && reasons[0] === "constant_price") {
-      box.appendChild(node("span", "deal-badge deal-badge-neutral", "7 天恒价"));
-      box.appendChild(
-        buildDealMeta(`均价 ${formatYuan(deal.weighted_mean)}`, `覆盖 ${formatPercent(deal.query_coverage)}`)
-      );
+      badgeRow.appendChild(node("span", "deal-badge deal-badge-neutral", "7 天恒价"));
+      if (scopeNote) badgeRow.appendChild(node("span", "deal-scope-tag", scopeNote));
+      box.appendChild(badgeRow);
+      box.title = `7日均价 ${formatYuan(deal.weighted_mean)} · 覆盖 ${formatPercent(deal.query_coverage)}`;
       return box;
     }
 
     if (badgeAllowed && reasons.length === 1 && reasons[0] === "above_p20") {
-      box.appendChild(node("span", "deal-badge deal-badge-neutral", "高于 P20"));
-      box.appendChild(
-        buildDealMeta(`P20 ${formatYuan(deal.p20)}`, `均价 ${formatYuan(deal.weighted_mean)}`)
-      );
+      badgeRow.appendChild(node("span", "deal-badge deal-badge-neutral", "高于 P20"));
+      if (scopeNote) badgeRow.appendChild(node("span", "deal-scope-tag", scopeNote));
+      if (dev && (dev.isLower || dev.isHigher)) {
+        badgeRow.appendChild(
+          node("span", `deal-delta ${dev.isLower ? "deal-delta-good" : "deal-delta-warn"} num`, dev.text)
+        );
+      }
+      box.appendChild(badgeRow);
+      const posBar = buildPricePositionBar(deal);
+      if (posBar) box.appendChild(posBar);
+      box.title = `P20 ${formatYuan(deal.p20)} · 7日均价 ${formatYuan(deal.weighted_mean)}`;
       return box;
     }
 
     if (deal.weighted_mean !== null && deal.weighted_mean !== undefined) {
-      box.appendChild(
-        node("span", "deal-badge deal-badge-muted", badgeAllowed ? "样本积累中" : "基础价参考")
-      );
-      box.appendChild(
-        buildDealMeta(`均价 ${formatYuan(deal.weighted_mean)}`, `覆盖 ${formatPercent(deal.query_coverage)}`)
-      );
+      const label = badgeAllowed ? `7日均 ${formatYuan(deal.weighted_mean)}` : "基础价参考";
+      badgeRow.appendChild(node("span", "deal-badge deal-badge-muted num", label));
+      if (scopeNote) badgeRow.appendChild(node("span", "deal-scope-tag", scopeNote));
+      box.appendChild(badgeRow);
+      box.title = `7日均价 ${formatYuan(deal.weighted_mean)} · 查询覆盖率 ${formatPercent(deal.query_coverage)}`;
       return box;
     }
 
-    box.appendChild(node("span", "deal-badge deal-badge-muted", "暂无历史"));
-    box.appendChild(buildDealMeta(`覆盖 ${formatPercent(deal.query_coverage)}`));
-    return box;
+    box.title = `暂无历史 · 查询覆盖率 ${formatPercent(deal.query_coverage)}`;
+    return null;
   }
 
   function buildLinkCell(offer, label = "去平台") {
     const td = document.createElement("td");
+    td.setAttribute("data-label", "操作");
     const stack = node("div", "action-stack");
     if (offer.source && offer.config_hash) {
       const trendBtn = node("button", "trend-trigger", "价格趋势");
       trendBtn.type = "button";
-      trendBtn.addEventListener("click", () => openTrend(offer));
+      trendBtn.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        openTrend(offer);
+      });
       stack.appendChild(trendBtn);
     }
     const safeUrl = safeHttpsUrl(offer.deep_link);
@@ -467,12 +1095,467 @@
       a.href = safeUrl;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
+      a.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      });
       stack.appendChild(a);
     } else if (!stack.childElementCount) {
       stack.appendChild(node("span", "cell-sub", "-"));
     }
     td.appendChild(stack);
     return td;
+  }
+
+  /* -------- Hardware Inspection Inline Drawer (100% Real API Fields) -------- */
+
+  function buildDetailGroup(title, pairs) {
+    const grp = node("div", "detail-group");
+    grp.appendChild(node("div", "detail-group-title", title));
+    pairs.forEach(([k, v, isNum]) => {
+      const kv = node("div", "detail-kv");
+      kv.appendChild(node("span", "detail-k", k));
+      kv.appendChild(node("span", `detail-v ${isNum ? "num" : ""}`, v));
+      grp.appendChild(kv);
+    });
+    return grp;
+  }
+
+  function formatExtraCostsSummary(extra) {
+    if (!extra || typeof extra !== "object") return "无附加披露";
+    const parts = [];
+    for (const [key, label] of Object.entries(EXTRA_ITEM_LABELS)) {
+      if (extra[key] !== null && extra[key] !== undefined) {
+        parts.push(`${label} ${formatYuan(extra[key])}`);
+      }
+    }
+    if (Array.isArray(extra.included_items) && extra.included_items.length) {
+      parts.push(`已含: ${extra.included_items.map((x) => EXTRA_ITEM_LABELS[x] || x).join("/")}`);
+    }
+    if (Array.isArray(extra.excluded_items) && extra.excluded_items.length) {
+      parts.push(`未计入: ${extra.excluded_items.map((x) => EXTRA_ITEM_LABELS[x] || x).join("/")}`);
+    }
+    return parts.join(" · ") || "按基准规则计费";
+  }
+
+  function buildDetailRow(offer, colSpan) {
+    const tr = node("tr", "detail-row");
+    const td = document.createElement("td");
+    td.colSpan = colSpan;
+
+    const drawer = node("div", "detail-drawer");
+    const grid = node("div", "detail-grid");
+
+    const totalVram = offer.vram_gb ? `${offer.vram_gb}GB × ${offer.gpu_count} = ${offer.vram_gb * offer.gpu_count}GB` : "未披露";
+    grid.appendChild(
+      buildDetailGroup("硬件与运行环境（接口实报）", [
+        ["GPU / 显存", totalVram, true],
+        ["CPU 规格", offer.cpu || "未披露", true],
+        ["内存 (RAM)", offer.ram_gb ? `${offer.ram_gb} GB` : "未披露", true],
+        ["磁盘容量", offer.disk_gb !== null && offer.disk_gb !== undefined ? `${offer.disk_gb} GB` : "未披露", true],
+        ["驱动版本", offer.driver || "未披露", true],
+        ["预置镜像", offer.image || "未披露", false],
+      ])
+    );
+
+    const perGbHour = perGbVramHourlyDecimal(offer);
+    const billingPairs = [
+      ["计费方式 / 基准", `${offer.billing_type || "-"} / ${offer.price_basis || "-"}`, true],
+      ["计费步长", `${offer.billing_granularity || 1} 分钟`, true],
+      ["最低计费时长", offer.minimum_duration ? `${offer.minimum_duration} 分钟` : "无限制", true],
+      ["最低消费额", offer.minimum_charge !== null && offer.minimum_charge !== undefined ? formatYuan(offer.minimum_charge, offer.currency) : "无", true],
+      ["开机准备耗时", offer.setup_time_estimate ? `${offer.setup_time_estimate} 分钟` : "0 分钟", true],
+      ["每 GB 显存时价", perGbHour ? `${formatYuan(perGbHour, offer.currency)}/GB·时` : "不适用", true],
+    ];
+    grid.appendChild(buildDetailGroup("计费粒度与成本拆解", billingPairs));
+
+    const availCountStr =
+      offer.available_count !== null && offer.available_count !== undefined
+        ? `${offer.available_count} ${COUNT_UNIT_LABELS[offer.count_unit] || offer.count_unit || ""}`.trim()
+        : "未报具体数";
+    grid.appendChild(
+      buildDetailGroup("机房区位与附加说明", [
+        ["平台 / 产品", `${providerLabel(offer.provider)} / ${offer.product}`, false],
+        ["机房区域 / 可用区", offer.zone ? `${offer.region} · ${offer.zone}` : offer.region, false],
+        ["实时余量 / 同机", `${availCountStr}${offer.same_host === true ? " · 同机多卡" : ""}`, true],
+        ["磁盘 / 费用备注", offer.disk_note || "无备注", false],
+        ["附加费用项", formatExtraCostsSummary(offer.extra_costs), false],
+      ])
+    );
+
+    grid.appendChild(
+      buildDetailGroup("快照与三维证据时效", [
+        ["快照版本", `v${offer.version}`, true],
+        ["抓取时间", formatDateTime(offer.fetched_at), true],
+        ["库存有效期", formatDateTime(offer.stock_expires_at), true],
+        ["价格有效期", formatDateTime(offer.price_expires_at), true],
+        ["快照截止", offer.expires_at ? formatDateTime(offer.expires_at) : "沿用分项截止", true],
+      ])
+    );
+
+    drawer.appendChild(grid);
+
+    const actions = node("div", "detail-actions");
+    actions.appendChild(
+      node("span", "detail-hash num", `offer_id: ${offer.offer_id} · config_hash: ${offer.config_hash}`)
+    );
+    const btnRow = node("div", "detail-btn-row");
+    if (offer.source && offer.config_hash) {
+      const tBtn = node("button", "btn btn-secondary btn-xs", "打开 SVG 价格趋势");
+      tBtn.type = "button";
+      tBtn.addEventListener("click", () => openTrend(offer));
+      btnRow.appendChild(tBtn);
+    }
+    const safeUrl = safeHttpsUrl(offer.deep_link);
+    if (safeUrl) {
+      const link = node("a", "link-btn", "前往平台直达核验");
+      link.href = safeUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      btnRow.appendChild(link);
+    }
+    actions.appendChild(btnRow);
+    drawer.appendChild(actions);
+
+    td.appendChild(drawer);
+    tr.appendChild(td);
+    return tr;
+  }
+
+  /* -------- Comparison Dock & Side-by-Side Drawer -------- */
+
+  function toggleCompareSelection(offer, checked) {
+    const key = offerKey(offer);
+    if (checked) {
+      if (!state.compareMap.has(key)) {
+        if (state.compareOrder.length >= MAX_COMPARE_ITEMS) {
+          showToast(`最多同时深度对比 ${MAX_COMPARE_ITEMS} 条报价，请先取消一项`, "err");
+          return false;
+        }
+        state.compareOrder.push(key);
+      }
+      state.compareMap.set(key, offer);
+    } else {
+      state.compareMap.delete(key);
+      state.compareOrder = state.compareOrder.filter((k) => k !== key);
+    }
+    renderCompareDock();
+    return true;
+  }
+
+  function syncCompareSelections(liveOffers) {
+    const freshByKey = new Map();
+    for (const offer of liveOffers) {
+      freshByKey.set(offerKey(offer), offer);
+    }
+    const now = Date.now();
+    const nextOrder = [];
+    for (const key of state.compareOrder) {
+      if (freshByKey.has(key)) {
+        state.compareMap.set(key, freshByKey.get(key));
+        nextOrder.push(key);
+      } else {
+        const existing = state.compareMap.get(key);
+        if (existing && expiry(existing) > now) {
+          nextOrder.push(key);
+        } else {
+          state.compareMap.delete(key);
+        }
+      }
+    }
+    state.compareOrder = nextOrder;
+    renderCompareDock();
+    if (state.compareOpen) {
+      if (state.compareOrder.length < 2) {
+        closeCompareDrawer();
+      } else {
+        renderCompareDrawer();
+      }
+    }
+  }
+
+  function renderCompareDock() {
+    const dock = el("compare-dock");
+    const countEl = el("compare-count");
+    const chipsEl = el("compare-chips");
+    const openBtn = el("compare-open-btn");
+    if (!dock || !countEl || !chipsEl || !openBtn) return;
+
+    const count = state.compareOrder.length;
+    countEl.textContent = String(count);
+    openBtn.disabled = count < 2;
+
+    if (count < 2) {
+      dock.classList.add("hidden");
+      chipsEl.replaceChildren();
+      return;
+    }
+
+    dock.classList.remove("hidden");
+    chipsEl.replaceChildren();
+    state.compareOrder.forEach((key) => {
+      const offer = state.compareMap.get(key);
+      if (!offer) return;
+      const chip = node("span", "compare-chip");
+      chip.appendChild(
+        node("span", "", `${providerLabel(offer.provider)} · ${offer.gpu_model_norm}×${offer.gpu_count}`)
+      );
+      chip.appendChild(node("strong", "num", formatYuan(offer.effective_task_cost)));
+      const rmBtn = node("button", "active-tag-close", "×");
+      rmBtn.type = "button";
+      rmBtn.setAttribute("aria-label", "移出对比");
+      rmBtn.addEventListener("click", () => {
+        toggleCompareSelection(offer, false);
+        if (state.lastOffersData) renderOffers(state.lastOffersData);
+      });
+      chip.appendChild(rmBtn);
+      chipsEl.appendChild(chip);
+    });
+  }
+
+  function openCompareDrawer() {
+    if (state.compareOrder.length < 2) return;
+    state.compareOpen = true;
+    renderCompareDrawer();
+    const drawer = el("compare-drawer");
+    if (drawer) drawer.classList.remove("hidden");
+  }
+
+  function closeCompareDrawer() {
+    state.compareOpen = false;
+    const drawer = el("compare-drawer");
+    if (drawer) drawer.classList.add("hidden");
+  }
+
+  function renderCompareDrawer() {
+    const body = el("compare-body");
+    const sub = el("compare-drawer-sub");
+    if (!body) return;
+    body.replaceChildren();
+    const items = state.compareOrder.map((k) => state.compareMap.get(k)).filter(Boolean);
+    if (items.length < 2) {
+      body.appendChild(node("div", "empty-inline", "请至少选择 2 条实时报价进行对比"));
+      return;
+    }
+    if (sub) {
+      sub.textContent = `当前对比 ${items.length} 条报价 · 预计时长 ${state.runtimeMinutes} 分钟 · 全部采用精确十进制计算`;
+    }
+
+    const findBestMin = (vals) => {
+      let best = null;
+      for (const v of vals) {
+        if (v === null || v === undefined) continue;
+        if (best === null || compareDecimal(v, best) < 0) best = v;
+      }
+      return best;
+    };
+
+    const taskCosts = items.map((o) => o.effective_task_cost);
+    const bestTaskCost = findBestMin(taskCosts);
+    const gpuHourlies = items.map((o) => perGpuHourlyDecimal(o));
+    const bestGpuHourly = findBestMin(gpuHourlies);
+    const gbHourlies = items.map((o) => perGbVramHourlyDecimal(o));
+    const bestGbHourly = findBestMin(gbHourlies);
+    const gbTaskCosts = items.map((o) => perGbTaskCostDecimal(o));
+    const bestGbTask = findBestMin(gbTaskCosts);
+    const totalVrams = items.map((o) => (o.vram_gb ? o.vram_gb * o.gpu_count : null));
+    const maxVram = totalVrams.reduce((acc, v) => (v !== null && (acc === null || v > acc) ? v : acc), null);
+
+    const table = node("table", "compare-table");
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    headRow.appendChild(node("th", "compare-metric-col", "对比维度"));
+    items.forEach((offer) => {
+      const th = document.createElement("th");
+      th.appendChild(node("div", "cell-main", `${providerLabel(offer.provider)} · ${offer.region}`));
+      th.appendChild(node("div", "cell-sub num", `${offer.gpu_model_norm} × ${offer.gpu_count}`));
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+
+    const addMetricRow = (label, cells) => {
+      const tr = document.createElement("tr");
+      tr.appendChild(node("td", "compare-metric-col", label));
+      cells.forEach(({ main, subText, best, isNum }) => {
+        const td = node("td", `${best ? "compare-best" : ""} ${isNum ? "num" : ""}`);
+        td.appendChild(node("div", "", main));
+        if (subText) td.appendChild(node("span", "compare-diff num", subText));
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    };
+
+    addMetricRow(
+      `本次任务总价 (${state.runtimeMinutes}m)`,
+      items.map((o, idx) => {
+        const val = taskCosts[idx];
+        const isBest = val !== null && bestTaskCost !== null && compareDecimal(val, bestTaskCost) === 0;
+        let diffText = isBest ? "本组最低" : "";
+        if (!isBest && val !== null && bestTaskCost !== null) {
+          const d = subDecimal(val, bestTaskCost);
+          if (d !== null) diffText = `+${formatCompactYuan(d, o.currency)}`;
+        }
+        return { main: formatYuan(val, o.currency), subText: diffText, best: isBest, isNum: true };
+      })
+    );
+
+    addMetricRow(
+      "单卡小时价",
+      items.map((o, idx) => {
+        const val = gpuHourlies[idx];
+        if (!val) {
+          return { main: unitPrice(o), subText: "套餐口径不折算", best: false, isNum: true };
+        }
+        const isBest = bestGpuHourly !== null && compareDecimal(val, bestGpuHourly) === 0;
+        let diffText = isBest ? "本组最低" : "";
+        if (!isBest && bestGpuHourly !== null) {
+          const d = subDecimal(val, bestGpuHourly);
+          if (d !== null) diffText = `+${formatCompactYuan(d, o.currency)}/卡时`;
+        }
+        return { main: `${formatYuan(val, o.currency)}/卡时`, subText: diffText, best: isBest, isNum: true };
+      })
+    );
+
+    addMetricRow(
+      "每 GB 显存时价",
+      items.map((o, idx) => {
+        const val = gbHourlies[idx];
+        if (!val) return { main: "-", subText: "显存或小时价缺失", best: false, isNum: true };
+        const isBest = bestGbHourly !== null && compareDecimal(val, bestGbHourly) === 0;
+        return {
+          main: `${formatYuan(val, o.currency)}/GB·时`,
+          subText: isBest ? "显存单价最优" : "",
+          best: isBest,
+          isNum: true,
+        };
+      })
+    );
+
+    addMetricRow(
+      "每 GB 显存任务成本",
+      items.map((o, idx) => {
+        const val = gbTaskCosts[idx];
+        if (!val) return { main: "-", subText: "", best: false, isNum: true };
+        const isBest = bestGbTask !== null && compareDecimal(val, bestGbTask) === 0;
+        return {
+          main: `${formatYuan(val, o.currency)}/GB`,
+          subText: isBest ? "任务性价比最优" : "",
+          best: isBest,
+          isNum: true,
+        };
+      })
+    );
+
+    addMetricRow(
+      "总显存容量",
+      items.map((o, idx) => {
+        const v = totalVrams[idx];
+        const isBest = v !== null && maxVram !== null && v === maxVram;
+        return {
+          main: v !== null ? `${v} GB` : "未披露",
+          subText: o.vram_gb ? `单卡 ${o.vram_gb}GB × ${o.gpu_count}` : "",
+          best: isBest,
+          isNum: true,
+        };
+      })
+    );
+
+    addMetricRow(
+      "近 7 天好价定位",
+      items.map((o) => {
+        const d = o.deal;
+        if (!d || d.badge_eligible === false) return { main: "无好价资格", subText: "", best: false, isNum: false };
+        const dev = d.current_price && d.weighted_mean ? pctDeviationDecimal(d.current_price, d.weighted_mean) : null;
+        return {
+          main: d.is_good_deal ? "近 7 天好价" : "常规区间",
+          subText: dev ? `${dev.text} 较均价 ${formatYuan(d.weighted_mean)}` : `覆盖 ${formatPercent(d.query_coverage)}`,
+          best: Boolean(d.is_good_deal),
+          isNum: true,
+        };
+      })
+    );
+
+    addMetricRow(
+      "计费步长 / 准备耗时",
+      items.map((o) => ({
+        main: `${o.billing_granularity}m 步长 · 计费 ${o.billed_minutes}m`,
+        subText: `准备 ${o.setup_time_estimate || 0}m · ${o.disk_note || o.estimate_status}`,
+        best: false,
+        isNum: true,
+      }))
+    );
+
+    addMetricRow(
+      "CPU / 内存 / 磁盘",
+      items.map((o) => ({
+        main: `${o.cpu || "未披露"}`,
+        subText: `内存 ${o.ram_gb ? o.ram_gb + "GB" : "未披露"} · 磁盘 ${o.disk_gb != null ? o.disk_gb + "GB" : "未披露"}`,
+        best: false,
+        isNum: true,
+      }))
+    );
+
+    addMetricRow(
+      "三维证据",
+      items.map((o) => ({
+        main: `${o.access_mode} / ${o.stock_level} / ${o.price_level}`,
+        subText: formatRemaining(Number.isFinite(expiry(o)) ? expiry(o) : null),
+        best: false,
+        isNum: true,
+      }))
+    );
+
+    table.appendChild(tbody);
+    body.appendChild(table);
+  }
+
+  /* -------- Sorting & Rendering Offers -------- */
+
+  function sortLiveOffers(items) {
+    const list = items.slice();
+    const dir = state.sortDir === "desc" ? -1 : 1;
+
+    const compareNullable = (aVal, bVal, cmpFn) => {
+      if (aVal === null && bVal === null) return 0;
+      if (aVal === null) return 1;
+      if (bVal === null) return -1;
+      return cmpFn(aVal, bVal) * dir;
+    };
+
+    list.sort((a, b) => {
+      if (state.sortKey === "cost") {
+        return compareNullable(a.effective_task_cost, b.effective_task_cost, compareDecimal);
+      }
+      if (state.sortKey === "unit_price") {
+        const pa = perGpuHourlyDecimal(a) || (a.package_terms ? a.package_terms.package_price : null);
+        const pb = perGpuHourlyDecimal(b) || (b.package_terms ? b.package_terms.package_price : null);
+        return compareNullable(pa, pb, compareDecimal);
+      }
+      if (state.sortKey === "vram") {
+        const va = a.vram_gb ? a.vram_gb * a.gpu_count : null;
+        const vb = b.vram_gb ? b.vram_gb * b.gpu_count : null;
+        return compareNullable(va, vb, (x, y) => (x < y ? -1 : x > y ? 1 : 0));
+      }
+      if (state.sortKey === "value") {
+        const ga = perGbVramHourlyDecimal(a);
+        const gb = perGbVramHourlyDecimal(b);
+        return compareNullable(ga, gb, compareDecimal);
+      }
+      return 0;
+    });
+    return list;
+  }
+
+  function syncSortHeaders() {
+    document.querySelectorAll(".sort-btn").forEach((btn) => {
+      const key = btn.dataset.sortKey;
+      const isActive = key === state.sortKey;
+      btn.classList.toggle("active", isActive);
+      btn.classList.toggle("asc", isActive && state.sortDir === "asc");
+      btn.classList.toggle("desc", isActive && state.sortDir === "desc");
+    });
   }
 
   function syncRefCollapse() {
@@ -486,12 +1569,23 @@
     btn.setAttribute("aria-label", label);
   }
 
-  function renderRowsBatched(tbody, items, buildRow, emptyText, colSpan, generation) {
+  function renderRowsBatched(tbody, items, buildRow, emptyText, colSpan, generation, onEmptyRelax) {
     tbody.replaceChildren();
     if (!items.length) {
       const tr = document.createElement("tr");
-      const td = node("td", "empty-cell", emptyText);
+      const td = node("td", "empty-cell");
       td.colSpan = colSpan;
+      if (onEmptyRelax) {
+        const box = node("div", "empty-state-box");
+        box.appendChild(node("span", "empty-state-title", emptyText));
+        const relaxBtn = node("button", "btn btn-secondary btn-xs", "一键放宽条件");
+        relaxBtn.type = "button";
+        relaxBtn.addEventListener("click", onEmptyRelax);
+        box.appendChild(relaxBtn);
+        td.appendChild(box);
+      } else {
+        td.textContent = emptyText;
+      }
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -505,7 +1599,12 @@
           ? document.createDocumentFragment()
           : tbody;
       for (let idx = offset; idx < end; idx++) {
-        container.appendChild(buildRow(items[idx], idx));
+        const built = buildRow(items[idx], idx);
+        if (Array.isArray(built)) {
+          built.forEach((row) => container.appendChild(row));
+        } else {
+          container.appendChild(built);
+        }
       }
       if (container !== tbody) tbody.appendChild(container);
       offset = end;
@@ -516,30 +1615,85 @@
     appendChunk();
   }
 
+  function attachRowToggle(tr, offer, colSpan) {
+    const key = offerKey(offer);
+    tr.classList.add("offer-row");
+    if (state.expandedKeys.has(key)) tr.classList.add("is-expanded");
+
+    tr.addEventListener("click", (ev) => {
+      const target = ev && ev.target;
+      if (target && target.tagName && ["BUTTON", "A", "INPUT", "LABEL"].includes(target.tagName)) {
+        return;
+      }
+      if (state.expandedKeys.has(key)) {
+        state.expandedKeys.delete(key);
+        tr.classList.remove("is-expanded");
+        const next = tr.nextElementSibling;
+        if (next && next.classList && next.classList.contains("detail-row")) {
+          next.remove();
+        }
+      } else {
+        state.expandedKeys.add(key);
+        tr.classList.add("is-expanded");
+        const detail = buildDetailRow(offer, colSpan);
+        if (typeof tr.after === "function") {
+          tr.after(detail);
+        } else if (tr.parentNode && typeof tr.parentNode.insertBefore === "function") {
+          tr.parentNode.insertBefore(detail, tr.nextSibling);
+        }
+      }
+    });
+
+    if (state.expandedKeys.has(key)) {
+      return [tr, buildDetailRow(offer, colSpan)];
+    }
+    return tr;
+  }
+
   function renderOffers(data) {
     window.clearTimeout(state.expiryTimer);
+    state.lastOffersData = data;
     const renderGen = state.generation.offers;
     const now = Date.now();
     const fresh = item => expiry(item) > now;
-    const live = (data.live || []).filter(fresh);
-    const unranked = (data.unranked || []).filter(fresh);
-    const soonest = Math.min(...[...live, ...unranked].map(expiry));
+    const rawLive = (data.live || []).filter(fresh);
+    const rawUnranked = (data.unranked || []).filter(fresh);
+    const soonest = Math.min(...[...rawLive, ...rawUnranked].map(expiry));
     if (Number.isFinite(soonest)) {
       state.expiryTimer = window.setTimeout(() => {
         renderOffers(data);
         scheduleReload();
       }, Math.min(2147483647, soonest - now));
     }
-    const reference = Array.isArray(data.reference) ? data.reference : [];
+    const rawReference = Array.isArray(data.reference) ? data.reference : [];
 
-    if (!state.gpuModel && !state.gpuCount && !state.maxCost && state.section === "all") {
+    const matchProvider = (item) => !state.providerFilter || item.provider === state.providerFilter;
+    const liveUnsorted = rawLive.filter(matchProvider);
+    const live = sortLiveOffers(liveUnsorted);
+    const unranked = rawUnranked.filter(matchProvider);
+    const reference = rawReference.filter(matchProvider);
+
+    const unfiltered = !state.gpuModel && !state.gpuCount && !state.maxCost && state.section === "all";
+    if (unfiltered) {
       state.knownModels = new Set();
+      state.knownProviders = new Set();
+      state.tickerPool = rawLive.slice();
+    } else if (!state.tickerPool.length && rawLive.length) {
+      state.tickerPool = rawLive.slice();
     }
-    for (const item of [...live, ...unranked, ...reference]) {
-      if (state.knownModels.size >= MAX_KNOWN_MODELS) break;
-      if (item.gpu_model_norm) state.knownModels.add(item.gpu_model_norm);
+    for (const item of [...rawLive, ...rawUnranked, ...rawReference]) {
+      if (item.provider) state.knownProviders.add(item.provider);
+      if (state.knownModels.size < MAX_KNOWN_MODELS && item.gpu_model_norm) {
+        state.knownModels.add(item.gpu_model_norm);
+      }
     }
     updateDatalist();
+    renderQuickModelChips();
+    renderActiveFilterTags();
+    syncStickySidebarOffset();
+    renderMarketTicker(state.tickerPool);
+    syncCompareSelections(rawLive);
+    syncSortHeaders();
 
     el("kpi-live").textContent = String(live.length);
     const goodDealsCount = live.filter(
@@ -557,14 +1711,33 @@
     }
     el("kpi-unranked").textContent = String(unranked.length);
     el("kpi-reference").textContent = String(reference.length);
-    el("kpi-lowest").textContent = live.length ? formatYuan(live[0].effective_task_cost) : "-";
+
+    let lowestCost = null;
+    for (const item of live) {
+      if (lowestCost === null || compareDecimal(item.effective_task_cost, lowestCost) < 0) {
+        lowestCost = item.effective_task_cost;
+      }
+    }
+    el("kpi-lowest").textContent = lowestCost !== null ? formatYuan(lowestCost) : "-";
 
     el("live-count-badge").textContent = String(live.length);
     el("unranked-count-badge").textContent = String(unranked.length);
     el("ref-count-badge").textContent = String(reference.length);
     state.lastRefCount = reference.length;
     syncRefCollapse();
-    el("live-subtitle").textContent = `按 ${data.runtime_minutes} 分钟预计任务总花费升序 · 须满足 S2+/P2+ 且未过期`;
+
+    const sortLabels = {
+      cost: "任务总花费",
+      unit_price: "单价",
+      vram: "总显存",
+      value: "每 GB 显存时价",
+    };
+    el("live-subtitle").textContent =
+      `${data.runtime_minutes} 分钟 · ${sortLabels[state.sortKey] || "任务总花费"}${state.sortDir === "asc" ? "升序" : "降序"}`;
+
+    const hasFilters = Boolean(
+      state.gpuModel || state.gpuCount || state.maxCost || state.section !== "all" || state.providerFilter
+    );
 
     const liveBody = el("live-tbody");
     renderRowsBatched(
@@ -572,8 +1745,30 @@
       live,
       (offer, idx) => {
         const tr = document.createElement("tr");
+        const key = offerKey(offer);
+        const isSelected = state.compareMap.has(key);
+        if (isSelected) tr.classList.add("is-selected");
 
-        const rankTd = document.createElement("td");
+        const checkTd = node("td", "col-check");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "row-check";
+        cb.checked = isSelected;
+        cb.setAttribute("aria-label", `选择对比 ${offerDisplayTitle(offer)}`);
+        cb.addEventListener("change", (ev) => {
+          if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+          const ok = toggleCompareSelection(offer, cb.checked);
+          if (!ok) {
+            cb.checked = false;
+          } else {
+            tr.classList.toggle("is-selected", cb.checked);
+          }
+        });
+        checkTd.appendChild(cb);
+        tr.appendChild(checkTd);
+
+        const rankTd = node("td", "col-rank");
+        rankTd.setAttribute("data-label", "排名");
         rankTd.appendChild(node("span", `rank-num num ${idx === 0 ? "rank-top" : ""}`, idx + 1));
         tr.appendChild(rankTd);
 
@@ -581,6 +1776,7 @@
         tr.appendChild(buildSpecCell(offer));
 
         const hourlyTd = node("td", "align-right num");
+        hourlyTd.setAttribute("data-label", "单价与定位");
         hourlyTd.appendChild(node("div", "cell-main price-unit-line", unitPrice(offer)));
         if (offer.billing_type === "spot") {
           hourlyTd.appendChild(node("div", "cell-sub", "抢占式 · 可能回收"));
@@ -590,24 +1786,37 @@
         tr.appendChild(hourlyTd);
 
         const totalTd = node("td", "align-right num");
+        totalTd.setAttribute("data-label", "预计总价");
         totalTd.appendChild(node("div", "price-hero", formatYuan(offer.effective_task_cost)));
-        totalTd.appendChild(node("div", "cell-sub", `计费 ${offer.billed_minutes} 分钟`));
+        if (offer.billed_minutes && offer.billed_minutes !== data.runtime_minutes) {
+          totalTd.appendChild(node("div", "cell-sub", `计 ${offer.billed_minutes}m`));
+        }
         tr.appendChild(totalTd);
 
-        const billingTd = document.createElement("td");
+        const billingTd = node("td", "align-right num");
+        billingTd.setAttribute("data-label", "计费 / 性价比");
+        const gbHour = perGbVramHourlyDecimal(offer);
+        billingTd.appendChild(
+          node(
+            "div",
+            "cell-main",
+            gbHour ? `${formatYuan(gbHour, offer.currency)}/GB·时` : `步长 ${offer.billing_granularity}m`
+          )
+        );
         const billParts = [`步长 ${offer.billing_granularity}m`];
         if (offer.setup_time_estimate > 0) billParts.push(`准备 ${offer.setup_time_estimate}m`);
-        billingTd.appendChild(node("div", "cell-main", billParts.join(" · ")));
-        billingTd.appendChild(node("div", "cell-sub", offer.disk_note || offer.estimate_status));
+        billingTd.appendChild(node("div", "cell-sub", billParts.join(" · ")));
+        if (offer.disk_note) billingTd.title = offer.disk_note;
         tr.appendChild(billingTd);
 
-        tr.appendChild(buildEvidenceCell(offer));
+        tr.appendChild(buildEvidenceCell(offer, false));
         tr.appendChild(buildLinkCell(offer, "直达核验"));
-        return tr;
+        return attachRowToggle(tr, offer, 9);
       },
       "当前筛选条件下暂无符合 S2+/P2+ 准入标准的实时有货条目",
-      8,
-      renderGen
+      9,
+      renderGen,
+      hasFilters ? resetFilters : null
     );
 
     const unrankedSection = el("unranked-section");
@@ -635,9 +1844,9 @@
           missTd.appendChild(tags);
           tr.appendChild(missTd);
 
-          tr.appendChild(buildEvidenceCell(offer));
+          tr.appendChild(buildEvidenceCell(offer, true));
           tr.appendChild(buildLinkCell(offer, "直达核验"));
-          return tr;
+          return attachRowToggle(tr, offer, 6);
         },
         "",
         6,
@@ -661,7 +1870,7 @@
         const refDeal = buildDealInline(offer, false);
         if (refDeal) refPriceTd.appendChild(refDeal);
         tr.appendChild(refPriceTd);
-        tr.appendChild(buildEvidenceCell(offer));
+        tr.appendChild(buildEvidenceCell(offer, true));
 
         const reasonTd = document.createElement("td");
         const tags = node("div", "tag-row");
@@ -672,7 +1881,7 @@
         tr.appendChild(reasonTd);
 
         tr.appendChild(buildLinkCell(offer, "直达平台"));
-        return tr;
+        return attachRowToggle(tr, offer, 6);
       },
       "参考区当前为空",
       6,
@@ -680,15 +1889,18 @@
     );
   }
 
+  /* -------- Wishlist Intents & SSE Log -------- */
+
   function renderIntents(intents) {
     const list = el("intent-list");
+    if (!list) return;
     list.replaceChildren();
     const items = Array.isArray(intents) ? intents : [];
     const enabledCount = items.filter((i) => i.enabled).length;
     el("kpi-intents").textContent = `${enabledCount} / ${items.length}`;
 
     if (!items.length) {
-      list.appendChild(node("div", "empty-inline", "暂无愿望单，在上方添加后将自动加速轮询并推送提醒"));
+      list.appendChild(node("div", "empty-inline", "暂无愿望单，添加后将自动加速轮询并推送提醒"));
       return;
     }
 
@@ -696,7 +1908,7 @@
       const card = node("div", `intent-card ${item.enabled ? "" : "disabled"}`);
 
       const head = node("div", "intent-head");
-      head.appendChild(node("span", "intent-title", `${item.gpu_model_norm} × ${item.gpu_count}`));
+      head.appendChild(node("span", "intent-title num", `${item.gpu_model_norm} × ${item.gpu_count}`));
       head.appendChild(node("span", `pill ${item.enabled ? "pill-ok" : "pill-muted"}`, item.enabled ? "监控中" : "已暂停"));
       card.appendChild(head);
 
@@ -728,7 +1940,8 @@
 
   function appendEvent(kind, summary, variant = "") {
     const log = el("event-log");
-    const placeholder = log.querySelector(".event-item.muted");
+    if (!log) return;
+    const placeholder = typeof log.querySelector === "function" ? log.querySelector(".event-item.muted") : null;
     if (placeholder) placeholder.remove();
 
     const li = node("li", `event-item ${variant}`);
@@ -743,6 +1956,109 @@
       log.lastElementChild.remove();
     }
   }
+
+  /* -------- Command Palette Search (/ or Cmd+K) -------- */
+
+  function buildCmdResults(query) {
+    const q = (query || "").trim().toLowerCase();
+    const out = [];
+
+    Array.from(state.knownModels)
+      .sort((a, b) => a.localeCompare(b))
+      .forEach((model) => {
+        if (!q || model.toLowerCase().includes(q)) {
+          out.push({
+            kind: "卡型筛选",
+            title: model,
+            sub: "应用精确卡型筛选",
+            run: () => {
+              el("gpu-filter").value = model;
+              applyFilters();
+            },
+          });
+        }
+      });
+
+    Array.from(state.knownProviders).forEach((prov) => {
+      const label = providerLabel(prov);
+      if (!q || prov.toLowerCase().includes(q) || label.toLowerCase().includes(q)) {
+        out.push({
+          kind: "平台定位",
+          title: label,
+          sub: `仅显示 ${label} (${prov})`,
+          run: () => {
+            state.providerFilter = prov;
+            if (state.lastOffersData) renderOffers(state.lastOffersData);
+          },
+        });
+      }
+    });
+
+    const livePool = state.lastOffersData && Array.isArray(state.lastOffersData.live) ? state.lastOffersData.live : [];
+    for (const offer of livePool) {
+      const title = offerDisplayTitle(offer);
+      if (
+        !q ||
+        title.toLowerCase().includes(q) ||
+        (offer.provider || "").toLowerCase().includes(q)
+      ) {
+        out.push({
+          kind: "查看趋势",
+          title,
+          sub: `${unitPrice(offer)} · 总价 ${formatYuan(offer.effective_task_cost)}`,
+          run: () => openTrend(offer),
+        });
+      }
+      if (out.length >= 24) break;
+    }
+
+    return out.slice(0, 16);
+  }
+
+  function renderCmdResults() {
+    const list = el("cmd-results");
+    if (!list) return;
+    list.replaceChildren();
+    if (!state.cmdItems.length) {
+      list.appendChild(node("div", "empty-inline", "未匹配到对应卡型或平台"));
+      return;
+    }
+    if (state.cmdIndex >= state.cmdItems.length) state.cmdIndex = 0;
+    state.cmdItems.forEach((item, idx) => {
+      const btn = node("button", `cmd-item ${idx === state.cmdIndex ? "active" : ""}`);
+      btn.type = "button";
+      const left = node("span", "", `${item.title}`);
+      const right = node("span", "cmd-item-sub num", `${item.kind} · ${item.sub}`);
+      btn.appendChild(left);
+      btn.appendChild(right);
+      btn.addEventListener("click", () => {
+        closeCmdPalette();
+        item.run();
+      });
+      list.appendChild(btn);
+    });
+  }
+
+  function openCmdPalette() {
+    const modal = el("cmd-modal");
+    const input = el("cmd-input");
+    if (!modal || !input) return;
+    state.cmdOpen = true;
+    state.cmdIndex = 0;
+    input.value = "";
+    state.cmdItems = buildCmdResults("");
+    renderCmdResults();
+    modal.classList.remove("hidden");
+    if (typeof input.focus === "function") input.focus();
+  }
+
+  function closeCmdPalette() {
+    const modal = el("cmd-modal");
+    state.cmdOpen = false;
+    if (modal) modal.classList.add("hidden");
+  }
+
+  /* -------- Data Loading -------- */
 
   function buildOffersQuery() {
     const params = new URLSearchParams();
@@ -761,13 +2077,13 @@
       data = await apiJson(buildOffersQuery());
     } catch (err) {
       if (generation !== state.generation.offers) return;
-      renderOffers({runtime_minutes: state.runtimeMinutes});
+      renderOffers({ runtime_minutes: state.runtimeMinutes });
       el("last-updated").textContent = "报价同步失败";
       throw err;
     }
     if (generation !== state.generation.offers) return;
     renderOffers(data);
-    el("last-updated").textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+    el("last-updated").textContent = `同步 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
   }
 
   async function loadHealth() {
@@ -782,6 +2098,8 @@
     if (generation === state.generation.intents) renderIntents(data);
   }
 
+  /* -------- Native SVG Trend Modal (Theme-Aware + All R2 Defenses) -------- */
+
   function svgNode(ns, tag, attrs, text) {
     const element = document.createElementNS(ns, tag);
     if (attrs) {
@@ -793,17 +2111,18 @@
     return element;
   }
 
-  function intervalStatusMeta(item) {
+  function intervalStatusMeta(item, theme) {
+    const t = theme || getSvgTheme();
     if (item.availability === "unavailable") {
-      return { label: "确认缺货", tagCls: "tag-bad", color: "#ef4444" };
+      return { label: "确认缺货", tagCls: "tag-bad", color: t.redSolid };
     }
     if (item.availability === "available" && item.price !== null && item.price !== undefined) {
-      return { label: "有货实价", tagCls: "tag-ok", color: "#22c55e" };
+      return { label: "有货实价", tagCls: "tag-ok", color: t.greenSolid };
     }
     if (item.availability === "available") {
-      return { label: "有货无实价", tagCls: "tag-warn", color: "#eab308" };
+      return { label: "有货无实价", tagCls: "tag-warn", color: t.yellowSolid };
     }
-    return { label: "未知", tagCls: "", color: "#94a3b8" };
+    return { label: "未知", tagCls: "", color: t.axisLine };
   }
 
   function renderTrendSummary(data) {
@@ -891,6 +2210,7 @@
     const svg = el("trend-svg");
     const hoverEl = el("trend-hover-readout");
     const ns = svg.namespaceURI;
+    const theme = getSvgTheme();
     svg.replaceChildren();
     hoverEl.textContent = "悬停曲线查看时段详情";
 
@@ -903,6 +2223,7 @@
     const trackH = 10;
     const trackGap = 8;
     const plotW = W - padL - padR;
+    const plotRight = padL + plotW;
     const trackY = H - padB - trackH;
     const plotBottom = trackY - trackGap;
     const plotH = plotBottom - padT;
@@ -923,8 +2244,8 @@
         y: padT,
         width: plotW,
         height: plotH,
-        fill: "#ffffff",
-        stroke: "#e2e8f0",
+        fill: theme.bg,
+        stroke: theme.grid,
         "stroke-width": 1,
       })
     );
@@ -932,6 +2253,32 @@
     // Highlight unobserved gaps (> 60s) honestly as blank intervals
     const gaps = [];
     let cursor = t0;
+    if (data.truncated && intervals.length) {
+      const firstStart = Date.parse(intervals[0].start);
+      if (Number.isFinite(firstStart) && firstStart > t0) {
+        const tx = xOf(firstStart);
+        const tw = Math.max(1.5, tx - padL);
+        const truncRect = svgNode(ns, "rect", {
+          x: padL.toFixed(2),
+          y: padT,
+          width: tw.toFixed(2),
+          height: plotH,
+          fill: theme.gap,
+          "fill-opacity": 0.9,
+        });
+        const tip = `早期轨迹已按 2000 段上限截断省略（上方均价 / P20 / 覆盖率仍按完整窗口计算）`;
+        truncRect.appendChild(svgNode(ns, "title", null, tip));
+        truncRect.addEventListener("mouseenter", () => {
+          hoverEl.textContent = tip;
+        });
+        truncRect.addEventListener("mouseleave", () => {
+          hoverEl.textContent = "悬停曲线查看时段详情";
+        });
+        svg.appendChild(truncRect);
+        cursor = firstStart;
+      }
+    }
+
     intervals.forEach((item) => {
       const s = Date.parse(item.start);
       const e = Date.parse(item.end);
@@ -945,13 +2292,13 @@
     }
     gaps.forEach(([gs, ge]) => {
       const gx = xOf(gs);
-      const gw = Math.max(1.5, xOf(ge) - gx);
+      const gw = Math.max(1.5, Math.min(plotRight, xOf(ge)) - gx);
       const gapRect = svgNode(ns, "rect", {
         x: gx.toFixed(2),
         y: padT,
         width: gw.toFixed(2),
         height: plotH,
-        fill: "#f1f5f9",
+        fill: theme.gap,
         "fill-opacity": 0.85,
       });
       const tip = `缺测/未知：${formatDateTime(new Date(gs).toISOString(), true)} ~ ${formatDateTime(new Date(ge).toISOString(), true)}（${formatDurationSeconds((ge - gs) / 1000)}，不填零）`;
@@ -988,7 +2335,7 @@
             x: padL + plotW / 2,
             y: padT + plotH / 2,
             "text-anchor": "middle",
-            fill: "#64748b",
+            fill: theme.axis,
             "font-size": 13,
           },
           "当前窗口暂无有效历史实价（缺测与缺货段绝不填零）"
@@ -1021,9 +2368,9 @@
           svgNode(ns, "line", {
             x1: padL,
             y1: y.toFixed(2),
-            x2: padL + plotW,
+            x2: plotRight,
             y2: y.toFixed(2),
-            stroke: "#e2e8f0",
+            stroke: theme.grid,
             "stroke-dasharray": i === 0 ? null : "2 3",
           })
         );
@@ -1035,7 +2382,7 @@
               x: padL - 8,
               y: (y + 4).toFixed(2),
               "text-anchor": "end",
-              fill: "#64748b",
+              fill: theme.axis,
               "font-size": 11,
             },
             formatYAxisYuan(val)
@@ -1064,9 +2411,9 @@
           return;
         }
         const x1 = xOf(s);
-        const x2 = xOf(e);
+        const x2 = Math.min(plotRight, Math.max(x1 + 1.2, xOf(e)));
         const y = yOf(val);
-        const w = Math.max(1.2, x2 - x1);
+        const w = Math.max(0.8, x2 - x1);
 
         // Subtle area fill under valid priced segment
         svg.appendChild(
@@ -1075,8 +2422,8 @@
             y: y.toFixed(2),
             width: w.toFixed(2),
             height: Math.max(0, plotBottom - y).toFixed(2),
-            fill: "#0f62fe",
-            "fill-opacity": 0.08,
+            fill: theme.line,
+            "fill-opacity": 0.1,
           })
         );
 
@@ -1088,7 +2435,7 @@
               y1: prevPricedY.toFixed(2),
               x2: x1.toFixed(2),
               y2: y.toFixed(2),
-              stroke: "#0f62fe",
+              stroke: theme.line,
               "stroke-width": 2,
             })
           );
@@ -1098,19 +2445,20 @@
           svgNode(ns, "line", {
             x1: x1.toFixed(2),
             y1: y.toFixed(2),
-            x2: Math.max(x1 + 1.2, x2).toFixed(2),
+            x2: x2.toFixed(2),
             y2: y.toFixed(2),
-            stroke: "#0f62fe",
-            "stroke-width": 2.5,
+            stroke: theme.line,
+            "stroke-width": 2.4,
             "stroke-linecap": "butt",
           })
         );
 
         const tip = `${formatDateTime(item.start, true)} ~ ${formatDateTime(item.end, true)}（${formatDurationSeconds((e - s) / 1000)}）· 有货实价 ${formatYuan(item.price)} ${unit}`;
+        const hitW = Math.min(plotRight - x1, Math.max(6, w));
         const hitRect = svgNode(ns, "rect", {
           x: x1.toFixed(2),
           y: padT,
-          width: Math.max(6, w).toFixed(2),
+          width: Math.max(1, hitW).toFixed(2),
           height: plotH,
           fill: "transparent",
         });
@@ -1139,10 +2487,10 @@
           svgNode(ns, "line", {
             x1: padL,
             y1: meanY.toFixed(2),
-            x2: padL + plotW,
+            x2: plotRight,
             y2: meanY.toFixed(2),
-            stroke: "#475569",
-            "stroke-width": 1.4,
+            stroke: theme.mean,
+            "stroke-width": 1.3,
             "stroke-dasharray": "5 4",
           })
         );
@@ -1152,10 +2500,10 @@
             ns,
             "text",
             {
-              x: padL + plotW - 4,
+              x: plotRight - 4,
               y: labelY.toFixed(2),
               "text-anchor": "end",
-              fill: "#475569",
+              fill: theme.mean,
               "font-size": 10.5,
               "font-weight": 600,
             },
@@ -1169,9 +2517,9 @@
           svgNode(ns, "line", {
             x1: padL,
             y1: p20Y.toFixed(2),
-            x2: padL + plotW,
+            x2: plotRight,
             y2: p20Y.toFixed(2),
-            stroke: "#15803d",
+            stroke: theme.p20,
             "stroke-width": 1.5,
             "stroke-dasharray": "3 3",
           })
@@ -1182,10 +2530,10 @@
             ns,
             "text",
             {
-              x: padL + plotW - 4,
+              x: plotRight - 4,
               y: labelY.toFixed(2),
               "text-anchor": "end",
-              fill: "#15803d",
+              fill: theme.p20,
               "font-size": 10.5,
               "font-weight": 600,
             },
@@ -1200,11 +2548,11 @@
         if (Number.isFinite(curVal)) {
           const cy = yOf(curVal);
           const dot = svgNode(ns, "circle", {
-            cx: (padL + plotW).toFixed(2),
+            cx: plotRight.toFixed(2),
             cy: cy.toFixed(2),
             r: 4.5,
-            fill: deal.is_good_deal ? "#15803d" : "#0f62fe",
-            stroke: "#ffffff",
+            fill: deal.is_good_deal ? theme.p20 : theme.line,
+            stroke: theme.dotStroke,
             "stroke-width": 1.5,
           });
           dot.appendChild(
@@ -1223,8 +2571,8 @@
         width: plotW,
         height: trackH,
         rx: 2,
-        fill: "#f1f5f9",
-        stroke: "#cbd5e1",
+        fill: theme.trackBg,
+        stroke: theme.trackBorder,
         "stroke-width": 0.8,
       })
     );
@@ -1236,7 +2584,7 @@
           x: padL - 8,
           y: trackY + trackH - 1,
           "text-anchor": "end",
-          fill: "#64748b",
+          fill: theme.axis,
           "font-size": 10,
         },
         "状态带"
@@ -1247,9 +2595,9 @@
       const s = Date.parse(item.start);
       const e = Date.parse(item.end);
       if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return;
-      const meta = intervalStatusMeta(item);
+      const meta = intervalStatusMeta(item, theme);
       const sx = xOf(s);
-      const sw = Math.max(1.5, xOf(e) - sx);
+      const sw = Math.max(1, Math.min(plotRight, xOf(e)) - sx);
       const bar = svgNode(ns, "rect", {
         x: sx.toFixed(2),
         y: trackY,
@@ -1282,7 +2630,7 @@
           y1: trackY + trackH,
           x2: x.toFixed(2),
           y2: trackY + trackH + 4,
-          stroke: "#94a3b8",
+          stroke: theme.axisLine,
         })
       );
       svg.appendChild(
@@ -1293,7 +2641,7 @@
             x: x.toFixed(2),
             y: H - 12,
             "text-anchor": anchor,
-            fill: "#64748b",
+            fill: theme.axis,
             "font-size": 10.5,
           },
           formatAxisTick(ms, data.window_hours || 168)
@@ -1310,7 +2658,7 @@
 
     const noteEl = el("trend-note");
     if (data.truncated) {
-      noteEl.textContent = "已按上限展示最新 2000 段曲线轨迹，上方均价 / P20 / 覆盖率仍基于完整窗口计算。";
+      noteEl.textContent = "已按上限展示最新 2000 段曲线轨迹，早期省略区已在画布左侧灰显标注；上方均价 / P20 / 覆盖率仍基于完整窗口计算。";
       noteEl.classList.remove("hidden");
     } else {
       noteEl.classList.add("hidden");
@@ -1483,6 +2831,8 @@
     el("trend-modal").classList.add("hidden");
   }
 
+  /* -------- Lifecycle, Refresh & SSE -------- */
+
   async function loadAll() {
     const tasks = [loadHealth(), loadOffers(), loadIntents()];
     if (state.trend.open) tasks.push(loadTrend());
@@ -1503,8 +2853,9 @@
 
   async function triggerManualRefresh() {
     const btn = el("refresh-btn");
+    const lbl = el("refresh-btn-label");
     btn.disabled = true;
-    btn.textContent = "刷新中...";
+    if (lbl) lbl.textContent = "刷新中...";
     try {
       const res = await apiJson("/api/v1/refresh", { method: "POST" });
       await loadAll();
@@ -1515,7 +2866,7 @@
       showToast(`手动刷新失败：${err.message}`, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "立即刷新";
+      if (lbl) lbl.textContent = "立即刷新";
     }
   }
 
@@ -1601,12 +2952,12 @@
     source.onerror = () => {
       setSseState(false, "实时流重连中...");
       state.generation.offers++;
-      renderOffers({runtime_minutes: state.runtimeMinutes});
+      renderOffers({ runtime_minutes: state.runtimeMinutes });
       invalidateTrendLiveState("实时流断开重连中");
       scheduleReload();
     };
 
-    source.addEventListener("heartbeat", (ev) => {
+    source.addEventListener("heartbeat", () => {
       setSseState(true, "实时流已连接");
       // A heartbeat confirms connectivity only. It cannot renew a quote.
     });
@@ -1661,7 +3012,36 @@
     });
   }
 
-  function applyFilters() {
+  /* -------- Filter Controls & Slider Sync -------- */
+
+  function syncDurationSlider(minutes) {
+    const slider = el("runtime-slider");
+    const readout = el("runtime-slider-readout");
+    if (slider) {
+      slider.value = String(Math.min(1440, Math.max(30, minutes)));
+    }
+    if (readout) {
+      readout.textContent = formatMinutesShort(minutes);
+    }
+  }
+
+  function syncStickySidebarOffset() {
+    if (
+      typeof document.querySelector !== "function" ||
+      !document.documentElement ||
+      !document.documentElement.style ||
+      typeof document.documentElement.style.setProperty !== "function"
+    ) {
+      return;
+    }
+    const consoleEl = document.querySelector(".sticky-console");
+    if (!consoleEl || typeof consoleEl.offsetHeight !== "number" || consoleEl.offsetHeight <= 0) {
+      return;
+    }
+    document.documentElement.style.setProperty("--side-sticky-top", `${consoleEl.offsetHeight + 12}px`);
+  }
+
+  function applyFilters(options = {}) {
     const minutes = positiveInt(el("runtime-input").value, 525600);
     const count = el("count-filter").value.trim();
     if (count && !positiveInt(count, 1024)) {
@@ -1681,9 +3061,13 @@
     document.querySelectorAll(".chip[data-minutes]").forEach((chip) => {
       chip.classList.toggle("active", Number(chip.dataset.minutes) === minutes);
     });
+    syncDurationSlider(minutes);
     syncRefCollapse();
 
-    renderOffers({runtime_minutes: minutes});
+    if (!options.keepExisting) {
+      renderActiveFilterTags();
+      syncStickySidebarOffset();
+    }
     loadOffers().catch((err) => showToast(`筛选失败：${err.message}`, "err"));
   }
 
@@ -1693,6 +3077,7 @@
     el("count-filter").value = "";
     el("max-cost-filter").value = "";
     el("section-filter").value = "all";
+    state.providerFilter = "";
     applyFilters();
   }
 
@@ -1706,12 +3091,119 @@
       log.replaceChildren(node("li", "event-item muted", "事件显示已清空，等待新事件..."));
     });
 
+    const themeBtn = el("theme-toggle-btn");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", () => {
+        applyTheme(state.theme === "dark" ? "light" : "dark", true);
+      });
+    }
+
+    const cmdBtn = el("cmd-trigger-btn");
+    if (cmdBtn) cmdBtn.addEventListener("click", openCmdPalette);
+
+    const cmdModal = el("cmd-modal");
+    const cmdInput = el("cmd-input");
+    if (cmdModal && cmdInput) {
+      cmdModal.addEventListener("click", (ev) => {
+        if (ev.target === cmdModal) closeCmdPalette();
+      });
+      cmdInput.addEventListener("input", () => {
+        state.cmdIndex = 0;
+        state.cmdItems = buildCmdResults(cmdInput.value);
+        renderCmdResults();
+      });
+      cmdInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          if (state.cmdItems.length) {
+            state.cmdIndex = (state.cmdIndex + 1) % state.cmdItems.length;
+            renderCmdResults();
+          }
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          if (state.cmdItems.length) {
+            state.cmdIndex = (state.cmdIndex - 1 + state.cmdItems.length) % state.cmdItems.length;
+            renderCmdResults();
+          }
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          const chosen = state.cmdItems[state.cmdIndex];
+          if (chosen) {
+            closeCmdPalette();
+            chosen.run();
+          }
+        }
+      });
+    }
+
+    const slider = el("runtime-slider");
+    if (slider) {
+      slider.addEventListener("input", () => {
+        const val = positiveInt(slider.value, 525600);
+        if (!val) return;
+        el("runtime-input").value = String(val);
+        syncDurationSlider(val);
+        document.querySelectorAll(".chip[data-minutes]").forEach((chip) => {
+          chip.classList.toggle("active", Number(chip.dataset.minutes) === val);
+        });
+        window.clearTimeout(state.sliderTimer);
+        state.sliderTimer = window.setTimeout(() => {
+          state.sliderTimer = null;
+          applyFilters({ keepExisting: true });
+        }, 220);
+      });
+      slider.addEventListener("change", () => {
+        window.clearTimeout(state.sliderTimer);
+        state.sliderTimer = null;
+        const val = positiveInt(slider.value, 525600);
+        if (!val) return;
+        el("runtime-input").value = String(val);
+        applyFilters({ keepExisting: true });
+      });
+    }
+
     document.querySelectorAll(".chip[data-minutes]").forEach((chip) => {
       chip.addEventListener("click", () => {
         el("runtime-input").value = chip.dataset.minutes || "120";
         applyFilters();
       });
     });
+
+    document.querySelectorAll(".sort-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.sortKey;
+        if (!key) return;
+        if (state.sortKey === key) {
+          state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
+        } else {
+          state.sortKey = key;
+          state.sortDir = key === "vram" ? "desc" : "asc";
+        }
+        syncSortHeaders();
+        if (state.lastOffersData) renderOffers(state.lastOffersData);
+      });
+    });
+
+    const compareClearBtn = el("compare-clear-btn");
+    if (compareClearBtn) {
+      compareClearBtn.addEventListener("click", () => {
+        state.compareOrder = [];
+        state.compareMap.clear();
+        closeCompareDrawer();
+        renderCompareDock();
+        if (state.lastOffersData) renderOffers(state.lastOffersData);
+      });
+    }
+    const compareOpenBtn = el("compare-open-btn");
+    if (compareOpenBtn) compareOpenBtn.addEventListener("click", openCompareDrawer);
+    const compareCloseBtn = el("compare-close-btn");
+    if (compareCloseBtn) compareCloseBtn.addEventListener("click", closeCompareDrawer);
+    const compareDrawer = el("compare-drawer");
+    if (compareDrawer) {
+      compareDrawer.addEventListener("click", (ev) => {
+        if (ev.target === compareDrawer) closeCompareDrawer();
+      });
+    }
 
     el("ref-section").addEventListener("toggle", () => {
       const detailsEl = el("ref-section");
@@ -1753,17 +3245,43 @@
         loadTrend();
       });
     });
+
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && state.trend.open) closeTrend();
+      if ((ev.metaKey || ev.ctrlKey) && ev.key && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        if (state.cmdOpen) closeCmdPalette();
+        else openCmdPalette();
+        return;
+      }
+      if (ev.key === "/" && !state.cmdOpen && !state.trend.open && !state.compareOpen) {
+        const active = document.activeElement;
+        const tag = active && active.tagName ? active.tagName.toUpperCase() : "";
+        if (!["INPUT", "TEXTAREA", "SELECT"].includes(tag)) {
+          ev.preventDefault();
+          openCmdPalette();
+          return;
+        }
+      }
+      if (ev.key === "Escape") {
+        if (state.cmdOpen) closeCmdPalette();
+        else if (state.compareOpen) closeCompareDrawer();
+        else if (state.trend.open) closeTrend();
+      }
     });
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
+    applyTheme(readSavedTheme(), false);
+    syncDurationSlider(state.runtimeMinutes);
     bindEvents();
+    syncStickySidebarOffset();
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("resize", syncStickySidebarOffset);
+    }
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         state.generation.offers++;
-        renderOffers({runtime_minutes: state.runtimeMinutes});
+        renderOffers({ runtime_minutes: state.runtimeMinutes });
         invalidateTrendLiveState("页面恢复同步中");
         scheduleReload();
       }
