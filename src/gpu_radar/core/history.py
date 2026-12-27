@@ -301,11 +301,12 @@ class _Distribution:
 
 
 def _distribution(
-    intervals: Iterable[PriceInterval], start: datetime, end: datetime
+    intervals: Iterable[PriceInterval], start: datetime, end: datetime, *, normalized: bool = False
 ) -> _Distribution:
     known = available = priced = timedelta()
     weights: dict[Decimal, timedelta] = {}
-    for row in normalize_intervals(intervals, start=start, end=end):
+    rows = intervals if normalized else normalize_intervals(intervals, start=start, end=end)
+    for row in rows:
         duration = row.end - row.start
         known += duration
         if row.availability != Availability.AVAILABLE:
@@ -336,13 +337,14 @@ def evaluate_deal(
     current_price: Decimal | None,
     now: datetime,
     window: timedelta = _WEEK,
+    normalized: bool = False,
 ) -> DealResult:
-    """The caller supplies a currently valid price for the same configuration, or None."""
+    """Set normalized only for normalize_intervals output over this exact window."""
     _check_price(current_price)
     if window <= timedelta():
         raise ValueError("Window must have positive duration")
     end = _utc(now)
-    data = _distribution(intervals, end - window, end)
+    data = _distribution(intervals, end - window, end, normalized=normalized)
     p20 = data.percentile(_P20)
     known_us = _micros_int(data.known)
     window_us = _micros_int(window)

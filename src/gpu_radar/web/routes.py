@@ -165,8 +165,16 @@ def _deal(
     hours: int,
     current: Decimal | None,
     unit: str,
+    *,
+    normalized: bool = False,
 ) -> Json:
-    result = evaluate_deal(intervals, current_price=current, now=now, window=timedelta(hours=hours))
+    result = evaluate_deal(
+        intervals,
+        current_price=current,
+        now=now,
+        window=timedelta(hours=hours),
+        normalized=normalized,
+    )
     return {
         "price_scope": "base_price",
         "is_good_deal": result.is_good_deal,
@@ -176,6 +184,10 @@ def _deal(
         "price_unit": unit,
         "query_coverage": _coverage(result.query_coverage),
         "price_coverage": _coverage(result.price_coverage),
+        "query_coverage_ok": "low_query_coverage" not in result.reasons,
+        "price_coverage_ok": "low_price_coverage" not in result.reasons
+        and "no_available_time" not in result.reasons,
+        "priced_duration_ok": "insufficient_priced_duration" not in result.reasons,
         "priced_seconds": result.priced_duration // timedelta(seconds=1),
         "window_hours": hours,
         "reasons": result.reasons,
@@ -251,7 +263,12 @@ class Board:
         entries: list[Listing] = []
         # No history work on the wishlist or the last-moment notification guard.
         since = self.clock() - timedelta(hours=_DEAL_HOURS) if include_deals else None
-        market = await self.db.market(tuple(self.sources), since=since)
+        market = await self.db.market(
+            tuple(self.sources),
+            since=since,
+            gpu_model=filters.gpu_model,
+            gpu_count=filters.gpu_count,
+        )
         now = self.clock()
         for source, version, valid, offer in market.offers:
             if (
@@ -314,7 +331,7 @@ class Board:
             "window_end": stamp(now),
             "window_hours": hours,
             "price_unit": unit,
-            "deal": _deal(intervals, now, hours, current, unit),
+            "deal": _deal(intervals, now, hours, current, unit, normalized=True),
             "intervals": [
                 {
                     "start": stamp(row.start),
@@ -381,15 +398,12 @@ async def _stream(
     loop = asyncio.get_running_loop()
     heartbeat = loop.time()
     try:
-        pruned = await board.db.pruned_seq()
-        if after > 0 and after < pruned:
-            resync = json.dumps({"reason": "cursor_pruned", "min_seq": pruned})
-            yield f"event: resync\ndata: {resync}\n\n"
-            after = pruned
         while not await request.is_disconnected():
-            rows = await board.db.read(
-                "SELECT seq,kind,payload FROM events WHERE seq>? ORDER BY seq LIMIT 100", after
-            )
+            pruned, rows = await board.db.event_batch(after)
+            if 0 < after < pruned:
+                after = pruned
+                resync = json.dumps({"reason": "cursor_pruned", "min_seq": pruned})
+                yield f"event: resync\ndata: {resync}\n\n"
             for row in rows:
                 after = row[0]
                 payload = row[2]
@@ -511,7 +525,7 @@ def install_routes(app: FastAPI) -> None:
                 }
             )
         background = board.background()
-        notifications = (
+        notifications: dict[str, dict[str, object]] = (
             board.notifications()
             if board.notifications is not None
             else {
@@ -519,6 +533,32 @@ def install_routes(app: FastAPI) -> None:
                 "wechat": {"enabled": False, "reason": "disabled"},
             }
         )
+        stats = await board.db.notification_stats()
+        for name, info in notifications.items():
+            row = stats.get(name)
+            configured = bool(info["enabled"])
+            status = info.get("queue_status", "disabled")
+            if configured and row and row["bad_record"] and status != "failed":
+                status = "degraded"
+            accepted = row["accepted"] if row else None
+            unknown = row["uncertain"] if row else 0
+            errors = row["errors"] if row else 0
+            if status in ("degraded", "failed") or unknown or errors:
+                delivery_state = "degraded"
+            elif not configured:
+                delivery_state = "not_configured"
+            else:
+                delivery_state = "accepted" if accepted else "idle"
+            info.update(
+                configured=configured,
+                queue_status=status,
+                last_accepted_at=accepted,
+                pending_count=row["pending"] if row else 0,
+                unknown_count=unknown,
+                error_count=errors,
+                delivery_state=delivery_state,
+                banner_visibility="unknown",
+            )
         return {
             "mode": board.mode,
             "mock": board.mock,

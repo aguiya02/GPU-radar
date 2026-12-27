@@ -105,9 +105,9 @@ class NotificationQueue:
         self.retry_seconds = retry_seconds
         self._locks = {g: asyncio.Lock() for g in plan.groups}
         self._wake = {g: asyncio.Event() for g in plan.groups}
-        self._workers: list[asyncio.Task[None]] = []
+        self._workers: dict[DeliveryGroup, asyncio.Task[None]] = {}
         self._errors: set[DeliveryGroup] = set()
-        self._bad = False
+        self._bad: set[DeliveryGroup] = set()
         self._stopping = False
 
     async def enqueue(self, message: Notification, priority: Priority = Priority.P1) -> None:
@@ -116,11 +116,21 @@ class NotificationQueue:
 
     @property
     def status(self) -> str:
-        if self._workers and any(t.done() for t in self._workers):
+        if any(t.done() for t in self._workers.values()):
             return "failed"
         if self._errors or self._bad:
             return "degraded"
         return "running" if self._workers else "stopped"
+
+    def group_status(self, group: DeliveryGroup) -> str:
+        if group not in self.plan.groups:
+            return "disabled"
+        worker = self._workers.get(group)
+        if worker and worker.done():
+            return "failed"
+        if group in self._errors or group in self._bad:
+            return "degraded"
+        return "running" if worker else "stopped"
 
     def wake(self) -> None:
         for wake in self._wake.values():
@@ -133,12 +143,12 @@ class NotificationQueue:
             ("UPDATE notifications SET status='unknown' WHERE status='sending'", ())
         )
         self._stopping = False
-        self._workers = [asyncio.create_task(self._run(g)) for g in self.plan.groups]
+        self._workers = {g: asyncio.create_task(self._run(g)) for g in self.plan.groups}
 
     async def close(self) -> None:
         self._stopping = True
         self.wake()
-        await asyncio.gather(*self._workers, return_exceptions=True)
+        await asyncio.gather(*self._workers.values(), return_exceptions=True)
         self._workers.clear()
 
     async def _run(self, group: DeliveryGroup) -> None:
@@ -209,7 +219,7 @@ class NotificationQueue:
                         raise ValueError("Malformed delivery")
                     priority = Priority(row["priority"])
                 except (ValueError, TypeError, AttributeError, RecursionError):
-                    self._bad = True
+                    self._bad.add(group)
                     await self.db.transaction(
                         (
                             "UPDATE notifications SET status='error' WHERE rowid=? "
@@ -376,9 +386,9 @@ class NotificationQueue:
             status = "failed"
         actions: list[Statement] = [
             (
-                "UPDATE notifications SET status=?,due=? WHERE event_id=? AND recipient_id=? "
-                "AND channel=? AND status='sending' RETURNING channel",
-                (status, stamp(due), *key),
+                "UPDATE notifications SET status=?,due=?,accepted_at=? WHERE event_id=? "
+                "AND recipient_id=? AND channel=? AND status='sending' RETURNING channel",
+                (status, stamp(due), stamp(due) if status == "sent" else None, *key),
             )
         ]
         if status == "failed" and following:

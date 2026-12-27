@@ -523,7 +523,8 @@ async def test_p2_10_cross_process_writer_exclusivity_protects_inflight_state(
 ) -> None:
     db_path = tmp_path / "exclusive.sqlite3"
     insert_sql = (
-        "INSERT INTO notifications VALUES("
+        "INSERT INTO notifications(event_id,recipient_id,channel,group_name,priority,"
+        "message,status,attempts,due) VALUES("
         "'e1','local','wx','wechat','P1','{}','sending',1,'2026-12-24T00:00:00+00:00')"
     )
     holder_script = (

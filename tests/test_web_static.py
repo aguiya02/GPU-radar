@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261225h" in html
+    assert "?v=20261227a" in html
 
     node = shutil.which("node")
     if not node:
@@ -862,3 +862,501 @@ function collectText(root, out = []) {
     )
     assert proc.returncode == 0, f"Node v0.3 harness failed: {proc.stderr}"
     assert proc.stdout.strip() == "V03_OK"
+
+
+def test_p2_frontend_units_truncation_clipping_coverage_and_notifications() -> None:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    assert "swatch-trunc" in html and "swatch-trunc" in css
+    assert ".notify-pill.err" in css and ".notify-meta" in css
+    assert "formatCoverageDisplay(" in js
+    assert "truncated-prefix" in js
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...xs) { xs.forEach((x) => this.set.add(x)); }
+  remove(...xs) { xs.forEach((x) => this.set.delete(x)); }
+  toggle(x, force) {
+    if (force === undefined) {
+      if (this.set.has(x)) this.set.delete(x); else this.set.add(x);
+    } else if (force) this.set.add(x); else this.set.delete(x);
+  }
+  contains(x) { return this.set.has(x); }
+}
+
+class FakeElement {
+  constructor(tag, id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    const svgNs = "http://www.w3.org/2000/svg";
+    const htmlNs = "http://www.w3.org/1999/xhtml";
+    this.namespaceURI = tag === "svg" ? svgNs : htmlNs;
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = {};
+    this.dataset = {};
+    this.classList = new FakeClassList();
+    this.listeners = {};
+    this.textContent = "";
+    this.value = "";
+    this.className = "";
+    this.title = "";
+    this.open = false;
+    this.style = {};
+  }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  closest() { return null; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  prepend(...cs) { cs.forEach((c) => { c.parentNode = this; }); this.children.unshift(...cs); }
+  remove() {}
+  replaceChildren(...cs) {
+    this.children = [];
+    cs.forEach((c) => this.appendChild(c));
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, payload = {}) {
+    const e = { target: this, preventDefault() {}, stopPropagation() {}, ...payload };
+    (this.listeners[ev] || []).forEach((fn) => fn(e));
+  }
+}
+
+const ids = [
+  "mode-badge", "sse-badge", "sse-text", "last-updated", "refresh-btn", "refresh-btn-label",
+  "toast-bar", "health-grid", "market-ticker", "runtime-input", "runtime-slider",
+  "runtime-slider-readout", "gpu-filter", "gpu-model-list", "gpu-quick-chips",
+  "active-filters", "count-filter", "max-cost-filter", "section-filter",
+  "apply-filter-btn", "reset-filter-btn", "kpi-live", "kpi-good-deals", "kpi-lowest",
+  "kpi-unranked", "kpi-reference", "kpi-intents", "live-count-badge", "live-subtitle",
+  "live-tbody", "unranked-section", "unranked-count-badge", "unranked-tbody",
+  "ref-section", "ref-count-badge", "ref-toggle-btn", "ref-body-wrap", "ref-tbody",
+  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu", "intent-count",
+  "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
+  "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
+  "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
+  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-results",
+  "trend-modal", "trend-title", "trend-subtitle", "trend-windows", "trend-close-btn",
+  "trend-summary", "trend-reasons", "trend-hover-readout", "trend-svg", "trend-note",
+  "trend-window-range", "trend-tbody"
+];
+const elements = Object.fromEntries(
+  ids.map((id) => [id, new FakeElement(id === "trend-svg" ? "svg" : "div", id)])
+);
+elements["runtime-input"].value = "120";
+elements["section-filter"].value = "all";
+elements["trend-modal"].classList.add("hidden");
+
+const docEl = new FakeElement("html");
+const docListeners = {};
+const trendChips = [24, 72, 168, 720].map((h) => {
+  const c = new FakeElement("button");
+  c.dataset.hours = String(h);
+  return c;
+});
+const document = {
+  hidden: false,
+  documentElement: docEl,
+  getElementById: (id) => elements[id] || null,
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => (sel === "#trend-windows .chip" ? trendChips : []),
+  addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+};
+
+class FakeEventSource {
+  constructor() {}
+  addEventListener() {}
+  close() {}
+}
+
+let healthPayload = {
+  mode: "watch", mock: false, providers: [],
+  notifications: {
+    desktop: {
+      enabled: true, configured: true, reason: "ok", queue_status: "running",
+      last_accepted_at: "2026-12-27T04:00:00Z", pending_count: 0, unknown_count: 0,
+      error_count: 0, delivery_state: "accepted", banner_visibility: "unknown",
+    },
+    wechat: {
+      enabled: true, configured: true, reason: "ok", queue_status: "running",
+      last_accepted_at: "2026-12-27T04:00:05Z", pending_count: 0, unknown_count: 0,
+      error_count: 0, delivery_state: "accepted", banner_visibility: "unknown",
+    },
+  },
+};
+
+const baseOffer = {
+  source: "a".repeat(64), billed_minutes: 120, access_mode: "PUBLIC",
+  stock_level: "S3", price_level: "P2", availability: "available",
+  available_count: 2, count_unit: "configuration", same_host: true,
+  ranked: true, evidence_live: true, reasons: [], currency: "CNY",
+  billing_type: "on_demand", fetched_at: "2026-12-27T00:00:00Z",
+  stock_expires_at: "2099-01-01T00:00:00Z", price_expires_at: "2099-01-01T00:00:00Z",
+  expires_at: "2099-01-01T00:00:00Z",
+};
+
+const sampleOffers = {
+  runtime_minutes: 120,
+  live: [
+    {
+      ...baseOffer, offer_id: "o-dual", config_hash: "cfg-dual", provider: "aigalaxy",
+      region: "上海", gpu_model_norm: "RTX 4090", gpu_count: 2, vram_gb: 24,
+      price_basis: "per_gpu", raw_price: "2.00", effective_task_cost: "8.00",
+      deal: {
+        is_good_deal: true, badge_eligible: true, price_unit: "cny_per_hour",
+        current_price: "4.000000", p20: "4.000000", weighted_mean: "4.500000",
+        query_coverage: "0.9500", price_coverage: "0.9500", priced_seconds: 100000, reasons: [],
+      },
+    },
+    {
+      ...baseOffer, offer_id: "o-mach", config_hash: "cfg-mach", provider: "gpuhome",
+      region: "江苏", gpu_model_norm: "RTX 5090", gpu_count: 1, vram_gb: 32,
+      price_basis: "per_machine", raw_price: "2.98", effective_task_cost: "5.96",
+      deal: {
+        is_good_deal: true, badge_eligible: true, price_unit: "cny_per_hour",
+        current_price: "2.980000", p20: "3.000000", weighted_mean: "3.200000",
+        query_coverage: "0.9500", price_coverage: "0.9500", priced_seconds: 100000, reasons: [],
+      },
+    },
+    {
+      ...baseOffer, offer_id: "o-pkg", config_hash: "cfg-pkg", provider: "matpool",
+      region: "1区", gpu_model_norm: "A100", gpu_count: 1, vram_gb: 40,
+      price_basis: "package", raw_price: null,
+      package_terms: { package_price: "12.00", package_duration: 720 },
+      effective_task_cost: "12.00",
+      deal: {
+        is_good_deal: true, badge_eligible: true, price_unit: "cny_per_package",
+        current_price: "12.000000", p20: "12.500000", weighted_mean: "14.000000",
+        query_coverage: "0.9500", price_coverage: "0.9500", priced_seconds: 100000, reasons: [],
+      },
+    },
+  ],
+  unranked: [],
+  reference: [],
+};
+
+const T0 = Date.parse("2026-11-27T00:00:00Z");
+const T1 = Date.parse("2026-12-27T00:00:00Z"); // 720h window
+let historyMode = "sparse_p203";
+const iso = (ms) => new Date(ms).toISOString();
+
+function makeHistoryResponse() {
+  if (historyMode === "sparse_p203") {
+    // 720h window with two 60s priced segs separated by 2s gap, unpriced seg,
+    // unavailable seg, and 60s terminal short seg ending at T1.
+    const aStart = T0 + 10 * 3600 * 1000;
+    const aEnd = aStart + 60 * 1000;
+    const bStart = aEnd + 2 * 1000; // 2-second gap!
+    const bEnd = bStart + 60 * 1000;
+    const uStart = bEnd + 3600 * 1000;
+    const uEnd = uStart + 60 * 1000;
+    const oStart = uEnd + 3600 * 1000;
+    const oEnd = oStart + 60 * 1000;
+    const tailStart = T1 - 60 * 1000;
+    return {
+      source: "a".repeat(64), config_hash: "cfg-dual",
+      window_start: iso(T0), window_end: iso(T1),
+      window_hours: 720, price_unit: "cny_per_hour", truncated: false,
+      deal: {
+        is_good_deal: false, current_price: "2.000000", weighted_mean: "2.000000",
+        p20: "2.000000", query_coverage: "0.8000", price_coverage: "0.8000",
+        query_coverage_ok: false, price_coverage_ok: false,
+        priced_seconds: 28800, window_hours: 720,
+        reasons: ["low_query_coverage", "low_price_coverage"],
+      },
+      intervals: [
+        { start: iso(aStart), end: iso(aEnd), availability: "available", price: "2.000000" },
+        { start: iso(bStart), end: iso(bEnd), availability: "available", price: "2.500000" },
+        { start: iso(uStart), end: iso(uEnd), availability: "available", price: null },
+        { start: iso(oStart), end: iso(oEnd), availability: "unavailable", price: null },
+        { start: iso(tailStart), end: iso(T1), availability: "available", price: "1.800000" },
+      ],
+    };
+  }
+  if (historyMode === "exact_80_ok") {
+    return {
+      source: "a".repeat(64), config_hash: "cfg-dual",
+      window_start: iso(T0), window_end: iso(T1),
+      window_hours: 720, price_unit: "cny_per_hour", truncated: false,
+      deal: {
+        is_good_deal: true, current_price: "2.000000", weighted_mean: "2.500000",
+        p20: "2.000000", query_coverage: "0.8000", price_coverage: "0.8000",
+        query_coverage_ok: true, price_coverage_ok: true,
+        priced_seconds: 28800, window_hours: 720, reasons: [],
+      },
+      intervals: [
+        { start: iso(T0), end: iso(T1), availability: "available", price: "2.000000" },
+      ],
+    };
+  }
+  // 2000-segment full-coverage truncated (or non-truncated) 720h payload (P2-02 + dense P2-03)
+  const truncated = historyMode === "trunc_2000";
+  const span = truncated ? 2000 * 60 * 1000 : (T1 - T0);
+  const startBase = T1 - span;
+  const step = Math.floor(span / 2000);
+  const segs = [];
+  for (let i = 0; i < 2000; i++) {
+    const s = startBase + i * step;
+    const e = i === 1999 ? T1 : s + step - (i === 500 ? 2000 : 0); // embed 2s gap at i=500
+    const avail = i === 700 ? "unavailable" : "available";
+    const price = i === 700 || i === 800 ? null : (i % 2 === 0 ? "1.000000" : "2.000000");
+    segs.push({
+      start: iso(s),
+      end: iso(e),
+      availability: avail,
+      price,
+    });
+  }
+  return {
+    source: "a".repeat(64), config_hash: "cfg-dual",
+    window_start: iso(T0), window_end: iso(T1),
+    window_hours: 720, price_unit: "cny_per_hour", truncated,
+    deal: {
+      is_good_deal: true, current_price: "1.000000", weighted_mean: "1.500000", p20: "1.000000",
+      query_coverage: "1.0000", price_coverage: "1.0000",
+      query_coverage_ok: true, price_coverage_ok: true,
+      priced_seconds: 2592000, window_hours: 720, reasons: [],
+    },
+    intervals: segs,
+  };
+}
+
+async function fetch(url) {
+  if (url === "/api/v1/health") {
+    return { ok: true, status: 200, json: async () => healthPayload };
+  }
+  if (url === "/api/v1/refresh") {
+    return { ok: true, status: 200, json: async () => ({ results: [{ status: "ok" }] }) };
+  }
+  if (url.startsWith("/api/v1/offers")) {
+    return { ok: true, status: 200, json: async () => sampleOffers };
+  }
+  if (url.startsWith("/api/v1/intents")) {
+    return { ok: true, status: 200, json: async () => [] };
+  }
+  if (url.startsWith("/api/v1/history")) {
+    return { ok: true, status: 200, json: async () => makeHistoryResponse() };
+  }
+  throw new Error("Unexpected URL: " + url);
+}
+
+const sandbox = {
+  document,
+  window: { setTimeout, clearTimeout },
+  setTimeout, clearTimeout,
+  EventSource: FakeEventSource,
+  fetch, URL, URLSearchParams, Date, Math, Number, String, Array, Object,
+  Set, Map, JSON, Error, Promise, encodeURIComponent,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+
+function findNodes(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of root.children || []) findNodes(c, pred, out);
+  return out;
+}
+
+function collectText(root, out = []) {
+  if (!root) return out;
+  if (root.textContent) out.push(root.textContent);
+  for (const c of root.children || []) collectText(c, out);
+  return out;
+}
+
+(async () => {
+  await docListeners["DOMContentLoaded"][0]();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // P2-06: Configured + accepted state vs degraded queue state
+  if (elements["notify-status-hint"].textContent !== "桌面 + 微信已配置") {
+    throw new Error("Expected configured pill, got: " + elements["notify-status-hint"].textContent);
+  }
+  const dndText = elements["notify-dnd-note"].textContent;
+  if (
+    !dndText.includes("最近系统受理") ||
+    !dndText.includes("横幅可见性未知") ||
+    !dndText.includes("勿扰")
+  ) {
+    throw new Error("Missing P2-06 notification acceptance/visibility hint: " + dndText);
+  }
+
+  // Trigger degraded queue state via visibilitychange reload
+  healthPayload = {
+    mode: "watch", mock: false, providers: [],
+    notifications: {
+      desktop: {
+        enabled: true, configured: true, reason: "ok", queue_status: "degraded",
+        last_accepted_at: null, pending_count: 1, unknown_count: 1, error_count: 0,
+        delivery_state: "degraded", banner_visibility: "unknown",
+      },
+      wechat: {
+        enabled: true, configured: true, reason: "ok", queue_status: "running",
+        last_accepted_at: "2026-12-27T04:00:05Z", pending_count: 0, unknown_count: 0,
+        error_count: 0, delivery_state: "accepted", banner_visibility: "unknown",
+      },
+    },
+  };
+  elements["refresh-btn"].dispatch("click");
+  await new Promise((r) => setTimeout(r, 30));
+  if (elements["notify-status-hint"].textContent !== "通知队列异常") {
+    throw new Error("Expected degraded pill, got: " + elements["notify-status-hint"].textContent);
+  }
+  if (!elements["notify-status-hint"].className.includes("err")) {
+    throw new Error("Expected err class on degraded pill");
+  }
+  const degradedNote = elements["notify-dnd-note"].textContent;
+  if (!degradedNote.includes("未决 1")) {
+    throw new Error("Missing unknown_count in degraded note: " + degradedNote);
+  }
+
+  // P2-01: Dual-GPU, per_machine, and package scope tags + tooltips
+  const liveText = collectText(elements["live-tbody"]).join("|");
+  for (const tag of ["整配置/时", "整机/时", "每套餐"]) {
+    if (!liveText.includes(tag)) throw new Error("Missing P2-01 scope tag: " + tag);
+  }
+  const dealInlines = findNodes(elements["live-tbody"], (n) => n.className === "deal-inline");
+  const titles = dealInlines.map((n) => n.title).join("|");
+  if (
+    !titles.includes("整配置(2卡)/小时") ||
+    !titles.includes("整机/小时") ||
+    !titles.includes("每套餐")
+  ) {
+    throw new Error("Missing P2-01 tooltip units: " + titles);
+  }
+
+  // P2-03 + P2-04 (sparse 720h + 1us below 80% coverage)
+  const trendBtns = findNodes(
+    elements["live-tbody"],
+    (n) => n.tagName === "BUTTON" && n.textContent === "价格趋势"
+  );
+  historyMode = "sparse_p203";
+  trendBtns[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+
+  // P2-04: 0.8000 with *_coverage_ok=false must render "略低于 80%" (not "80%")
+  const sumText = collectText(elements["trend-summary"]).join("|");
+  if (!sumText.includes("查 略低于 80%") || !sumText.includes("价 略低于 80%")) {
+    throw new Error("P2-04 below-80 label mismatch: " + sumText);
+  }
+
+  // P2-03: Strict true-boundary clipping on price-seg, status-seg, 2s gap, and terminal segment
+  const padL = 68, plotW = 668, plotRight = padL + plotW;
+  const svg = elements["trend-svg"];
+  const byKind = (k) => findNodes(svg, (n) => n.attrs["data-kind"] === k);
+  const priceSegs = byKind("price-seg");
+  const priceConns = byKind("price-conn");
+  const statusSegs = byKind("status-seg");
+  const gapSegs = byKind("gap-seg");
+  if (priceSegs.length !== 3) throw new Error("Expected 3 priced segs, got " + priceSegs.length);
+  if (priceConns.length !== 0) throw new Error("2s gap must have 0 vertical connectors");
+  if (statusSegs.length !== 5) throw new Error("Expected 5 status segs, got " + statusSegs.length);
+  if (gapSegs.length < 4) throw new Error("Expected gap-seg including 2s gap: " + gapSegs.length);
+
+  // Verify first two priced segs (60s each, 2s apart) do NOT overshoot across the 2s gap
+  const p0x2 = Number(priceSegs[0].attrs.x2);
+  const p1x1 = Number(priceSegs[1].attrs.x1);
+  if (!(p0x2 < p1x1)) {
+    throw new Error(`P2-03 overshoot across 2s gap: seg0.x2=${p0x2} >= seg1.x1=${p1x1}`);
+  }
+  const p0Width = p0x2 - Number(priceSegs[0].attrs.x1);
+  if (p0Width > 0.05) throw new Error("60s segment width inflated: " + p0Width);
+
+  // Verify terminal 60s segment ends strictly at plotRight without overflow
+  const tailX2 = Number(priceSegs[2].attrs.x2);
+  if (tailX2 > plotRight + 0.001) throw new Error("Terminal seg overflowed plotRight: " + tailX2);
+  for (const s of statusSegs) {
+    const sw = Number(s.attrs.width);
+    if (sw > 0.05) throw new Error("60s status bar inflated past true boundary: " + sw);
+  }
+  const allHits = [...byKind("hit"), ...byKind("status-hit")];
+  for (const h of allHits) {
+    const hx = Number(h.attrs.x), hw = Number(h.attrs.width);
+    if (hx < padL - 0.001 || hx + hw > plotRight + 0.001) {
+      throw new Error(`Hit rect escaped plot bounds: x=${hx}, w=${hw}`);
+    }
+  }
+
+  // P2-04: exact 80% ok renders "查 80%" and "价 80%"
+  historyMode = "exact_80_ok";
+  trendChips[3].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const okSumText = collectText(elements["trend-summary"]).join("|");
+  if (
+    !okSumText.includes("查 80%") ||
+    !okSumText.includes("价 80%") ||
+    okSumText.includes("略低于")
+  ) {
+    throw new Error("P2-04 exact-80 label mismatch: " + okSumText);
+  }
+
+  // P2-02: 2000-segment truncated vs non-truncated + dense aggregation
+  historyMode = "trunc_2000";
+  trendChips[2].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const truncSub = elements["trend-subtitle"].textContent;
+  if (
+    !truncSub.includes("已展示最近 2000 段") ||
+    !truncSub.includes("较早区间未展示") ||
+    truncSub.includes("共 2000 段")
+  ) {
+    throw new Error("P2-02 truncated subtitle misleading: " + truncSub);
+  }
+  const truncPrefixes = byKind("truncated-prefix");
+  const truncTracks = byKind("truncated-track");
+  if (truncPrefixes.length !== 1 || truncTracks.length !== 1) {
+    throw new Error("P2-02 truncated prefix or track missing");
+  }
+  if (truncPrefixes[0].attrs.fill !== "url(#trend-trunc-hatch)") {
+    throw new Error("P2-02 truncated prefix must use distinct hatch pattern");
+  }
+  truncPrefixes[0].dispatch("mouseenter");
+  const hoverTxt = elements["trend-hover-readout"].textContent;
+  if (!hoverTxt.includes("较早区间未展示")) {
+    throw new Error("P2-02 truncated hover text mismatch: " + hoverTxt);
+  }
+  // Dense mode must keep SVG direct children far below 10,025 and preserve gap markers
+  if (svg.children.length >= 4000) {
+    throw new Error("Dense SVG node count too high: " + svg.children.length);
+  }
+  const denseGapMarkers = [...byKind("gap-marker"), ...byKind("gap-tick")];
+  if (denseGapMarkers.length < 1) {
+    throw new Error("Dense aggregation lost embedded 2s gap marker");
+  }
+
+  // Non-truncated 2000-segment sample: subtitle says "共 2000 段" and no truncated-prefix
+  historyMode = "full_2000";
+  trendChips[3].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const fullSub = elements["trend-subtitle"].textContent;
+  if (!fullSub.includes("共 2000 段")) {
+    throw new Error("Non-truncated 2000 subtitle mismatch: " + fullSub);
+  }
+  if (byKind("truncated-prefix").length !== 0) {
+    throw new Error("Non-truncated 2000 sample must not render truncated-prefix");
+  }
+
+  process.stdout.write("P2_DOM_OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(  # noqa: S603
+        [node, "-e", harness, str(STATIC_DIR / "app.js")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node P2 harness failed: {proc.stderr}"
+    assert proc.stdout.strip() == "P2_DOM_OK"

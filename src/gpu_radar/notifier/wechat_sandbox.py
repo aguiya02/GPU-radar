@@ -79,6 +79,10 @@ _HOST_LABELS: Final[dict[str, str]] = {
     "www.autodl.com": "AutoDL",
     "gpuhome.cc": "智川云",
     "www.gpuhome.cc": "智川云",
+    "ai-galaxy.cn": "智星云",
+    "www.ai-galaxy.cn": "智星云",
+    "gpu.ai-galaxy.com": "智星云",
+    "gpu.ai-galaxy.cn": "智星云",
     "xiangongyun.com": "仙宫云",
     "www.xiangongyun.com": "仙宫云",
     "suanjiayun.com": "算家云",
@@ -157,7 +161,7 @@ class _CachedToken:
     generation: int
 
 
-def _platform_label(deep_link: str | None) -> str:
+def platform_label(deep_link: str | None) -> str:
     if deep_link is None:
         return "GPU Radar"
     host = urlsplit(deep_link).netloc.lower()
@@ -184,7 +188,7 @@ def _build_template_payload(
     now: datetime,
     default_url: str | None,
 ) -> dict[str, object]:
-    platform = _platform_label(message.deep_link)
+    platform = platform_label(message.deep_link)
     gpu_text, price_text = _split_gpu_and_price(message.body)
     ts = now.astimezone(_BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
     target_url = message.deep_link or default_url

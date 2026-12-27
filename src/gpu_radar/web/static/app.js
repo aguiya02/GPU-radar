@@ -372,6 +372,16 @@
     return `${shiftedWhole}.${rest.slice(0, 2)}%`;
   }
 
+  function formatCoverageDisplay(raw, okFlag, lowReasonPresent) {
+    if (raw === null || raw === undefined || raw === "") return "-";
+    const formatted = formatPercent(raw);
+    const belowThreshold = okFlag === false || Boolean(lowReasonPresent);
+    if (belowThreshold && (formatted === "80%" || compareDecimal(raw, "0.8") >= 0)) {
+      return "略低于 80%";
+    }
+    return formatted;
+  }
+
   function formatDurationSeconds(seconds) {
     if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "-";
     const total = Math.floor(seconds);
@@ -512,6 +522,8 @@
           axis: "#8d96a8",
           axisLine: "#444d61",
           gap: "#181c26",
+          truncBg: "#171c2b",
+          truncStroke: "#475569",
           line: "#ff6a2b",
           mean: "#9aa3b5",
           p20: "#34d399",
@@ -528,6 +540,8 @@
           axis: "#71717a",
           axisLine: "#a1a1aa",
           gap: "#f4f4f5",
+          truncBg: "#eef2ff",
+          truncStroke: "#a5b4fc",
           line: "#ff4f00",
           mean: "#52525b",
           p20: "#059669",
@@ -548,6 +562,8 @@
           axis: pick("--svg-axis", fallback.axis),
           axisLine: pick("--svg-axis-line", fallback.axisLine),
           gap: pick("--svg-gap", fallback.gap),
+          truncBg: pick("--svg-trunc-bg", fallback.truncBg),
+          truncStroke: pick("--svg-trunc-stroke", fallback.truncStroke),
           line: pick("--svg-line", fallback.line),
           mean: pick("--svg-mean", fallback.mean),
           p20: pick("--svg-p20", fallback.p20),
@@ -719,36 +735,84 @@
     if (!notifications || typeof notifications !== "object") {
       hint.textContent = "通知状态未知";
       hint.className = "notify-pill";
+      if (note) {
+        note.textContent = "";
+        note.className = "notify-meta hidden";
+      }
       return;
     }
     const desktop = notifications.desktop || {};
     const wechat = notifications.wechat || {};
-    if (desktop.enabled && wechat.enabled) {
-      hint.textContent = "桌面 + 微信就绪";
+    const isConfigured = (info) =>
+      info.configured !== undefined ? Boolean(info.configured) : Boolean(info.enabled);
+    const isDegraded = (info) => {
+      if (!isConfigured(info)) return false;
+      const qStatus = info.queue_status || "";
+      const unknownCnt = Number(info.unknown_count) || 0;
+      const errorCnt = Number(info.error_count) || 0;
+      return (
+        qStatus === "degraded" ||
+        qStatus === "failed" ||
+        info.delivery_state === "degraded" ||
+        unknownCnt > 0 ||
+        errorCnt > 0
+      );
+    };
+    const describeChannel = (label, info, isDesktop) => {
+      if (!isConfigured(info)) {
+        return `${label}未配置（${NOTIFY_REASON_LABELS[info.reason] || "未启用"}）`;
+      }
+      const unknownCnt = Number(info.unknown_count) || 0;
+      const errorCnt = Number(info.error_count) || 0;
+      const pendingCnt = Number(info.pending_count) || 0;
+      if (isDegraded(info)) {
+        const counts = [`未决 ${unknownCnt}`, `失败 ${errorCnt}`];
+        if (pendingCnt > 0) counts.push(`待发 ${pendingCnt}`);
+        return `${label}队列异常（${counts.join(" / ")}）`;
+      }
+      if (info.last_accepted_at) {
+        return `${label}最近${isDesktop ? "系统" : "通道"}受理 ${formatDateTime(info.last_accepted_at, true)}`;
+      }
+      return `${label}已配置（暂无受理记录）`;
+    };
+
+    const desktopOk = isConfigured(desktop);
+    const wechatOk = isConfigured(wechat);
+    const anyDegraded = isDegraded(desktop) || isDegraded(wechat);
+
+    if (anyDegraded) {
+      hint.textContent = "通知队列异常";
+      hint.className = "notify-pill err";
+    } else if (desktopOk && wechatOk) {
+      hint.textContent = "桌面 + 微信已配置";
       hint.className = "notify-pill ready";
-      const tip = "命中后双通道自动受理投递；若本机开启系统勿扰模式，桌面弹窗将被系统静默收纳，微信推送不受影响。";
-      hint.title = tip;
-      if (note) note.textContent = tip;
-    } else if (wechat.enabled) {
-      const reason = NOTIFY_REASON_LABELS[desktop.reason] || "桌面已关闭";
-      hint.textContent = "仅微信就绪";
+    } else if (wechatOk) {
+      hint.textContent = "仅微信已配置";
       hint.className = "notify-pill ready";
-      const tip = `微信通道已受理投递（${reason}）。`;
-      hint.title = tip;
-      if (note) note.textContent = tip;
-    } else if (desktop.enabled) {
-      hint.textContent = "仅桌面弹窗";
+    } else if (desktopOk) {
+      hint.textContent = "仅桌面已配置";
       hint.className = "notify-pill ready";
-      const tip = "桌面通知由操作系统受理；若开启 Windows 勿扰模式，横幅可能不主动弹出，请在通知中心查收。";
-      hint.title = tip;
-      if (note) note.textContent = tip;
+    } else {
+      hint.textContent = "通知未配置";
+      hint.className = "notify-pill warn";
+    }
+
+    const parts = [];
+    if (desktopOk || wechatOk) {
+      parts.push(describeChannel("桌面", desktop, true));
+      parts.push(describeChannel("微信", wechat, false));
+      if (desktopOk) {
+        parts.push("横幅可见性未知（如开启系统勿扰可能静默收进通知中心，不影响微信独立发送）");
+      }
     } else {
       const reason = NOTIFY_REASON_LABELS[wechat.reason] || "未配置通知通道";
-      hint.textContent = "通知关闭";
-      hint.className = "notify-pill warn";
-      const tip = `当前仅在页面实时事件流与顶部提醒条展示命中（${reason}）。`;
-      hint.title = tip;
-      if (note) note.textContent = tip;
+      parts.push(`当前仅在页面实时事件流与顶部提醒条展示命中（${reason}）`);
+    }
+    const detail = parts.join(" · ");
+    hint.title = detail;
+    if (note) {
+      note.textContent = detail;
+      note.className = `notify-meta${anyDegraded ? " is-degraded" : ""}`;
     }
   }
 
@@ -1005,7 +1069,17 @@
   function dealScopeNote(offer) {
     if (offer.price_basis === "package") return "每套餐";
     if (offer.gpu_count > 1) return "整配置/时";
+    if (offer.price_basis === "per_machine") return "整机/时";
     return "";
+  }
+
+  function dealUnitLabel(offer, deal) {
+    if (offer.price_basis === "package" || deal?.price_unit === "cny_per_package") {
+      return "每套餐";
+    }
+    if (offer.gpu_count > 1) return `整配置(${offer.gpu_count}卡)/小时`;
+    if (offer.price_basis === "per_machine") return "整机/小时";
+    return "单卡/小时";
   }
 
   function buildDealInline(offer, allowGoodBadge) {
@@ -1020,6 +1094,12 @@
         deal.badge_eligible !== false
     );
     const scopeNote = dealScopeNote(offer);
+    const unitLabel = dealUnitLabel(offer, deal);
+    const queryCovText = formatCoverageDisplay(
+      deal.query_coverage,
+      deal.query_coverage_ok,
+      reasons.includes("low_query_coverage")
+    );
 
     const badgeRow = node("div", "deal-badge-row");
     const dev =
@@ -1036,7 +1116,7 @@
       box.appendChild(badgeRow);
       const posBar = buildPricePositionBar(deal);
       if (posBar) box.appendChild(posBar);
-      box.title = `P20 ${formatYuan(deal.p20)} · 7日均价 ${formatYuan(deal.weighted_mean)} · 覆盖 ${formatPercent(deal.query_coverage)}`;
+      box.title = `口径 ${unitLabel} · P20 ${formatYuan(deal.p20)} · 7日均价 ${formatYuan(deal.weighted_mean)} · 覆盖 ${queryCovText}`;
       return box;
     }
 
@@ -1044,7 +1124,7 @@
       badgeRow.appendChild(node("span", "deal-badge deal-badge-neutral", "7 天恒价"));
       if (scopeNote) badgeRow.appendChild(node("span", "deal-scope-tag", scopeNote));
       box.appendChild(badgeRow);
-      box.title = `7日均价 ${formatYuan(deal.weighted_mean)} · 覆盖 ${formatPercent(deal.query_coverage)}`;
+      box.title = `口径 ${unitLabel} · 7日均价 ${formatYuan(deal.weighted_mean)} · 覆盖 ${queryCovText}`;
       return box;
     }
 
@@ -1059,7 +1139,7 @@
       box.appendChild(badgeRow);
       const posBar = buildPricePositionBar(deal);
       if (posBar) box.appendChild(posBar);
-      box.title = `P20 ${formatYuan(deal.p20)} · 7日均价 ${formatYuan(deal.weighted_mean)}`;
+      box.title = `口径 ${unitLabel} · P20 ${formatYuan(deal.p20)} · 7日均价 ${formatYuan(deal.weighted_mean)}`;
       return box;
     }
 
@@ -1068,11 +1148,11 @@
       badgeRow.appendChild(node("span", "deal-badge deal-badge-muted num", label));
       if (scopeNote) badgeRow.appendChild(node("span", "deal-scope-tag", scopeNote));
       box.appendChild(badgeRow);
-      box.title = `7日均价 ${formatYuan(deal.weighted_mean)} · 查询覆盖率 ${formatPercent(deal.query_coverage)}`;
+      box.title = `口径 ${unitLabel} · 7日均价 ${formatYuan(deal.weighted_mean)} · 查询覆盖率 ${queryCovText}`;
       return box;
     }
 
-    box.title = `暂无历史 · 查询覆盖率 ${formatPercent(deal.query_coverage)}`;
+    box.title = `口径 ${unitLabel} · 暂无历史 · 查询覆盖率 ${queryCovText}`;
     return null;
   }
 
@@ -2162,6 +2242,21 @@
     }
     summary.appendChild(statusCard);
 
+    const reasons = Array.isArray(deal.reasons) ? deal.reasons : [];
+    const queryCovDisplay = formatCoverageDisplay(
+      deal.query_coverage,
+      deal.query_coverage_ok,
+      reasons.includes("low_query_coverage")
+    );
+    const priceCovDisplay =
+      deal.price_coverage !== null && deal.price_coverage !== undefined
+        ? formatCoverageDisplay(
+            deal.price_coverage,
+            deal.price_coverage_ok,
+            reasons.includes("low_price_coverage")
+          )
+        : "无有货样本";
+
     const cards = [
       {
         label: `当前基础规范价 (${unit})`,
@@ -2180,8 +2275,8 @@
       },
       {
         label: "双覆盖率（门槛 ≥ 80%）",
-        val: `查 ${formatPercent(deal.query_coverage)}`,
-        sub: `价 ${deal.price_coverage !== null && deal.price_coverage !== undefined ? formatPercent(deal.price_coverage) : "无有货样本"}`,
+        val: `查 ${queryCovDisplay}`,
+        sub: `价 ${priceCovDisplay}`,
       },
     ];
 
@@ -2195,7 +2290,6 @@
 
     const reasonsBox = el("trend-reasons");
     reasonsBox.replaceChildren();
-    const reasons = Array.isArray(deal.reasons) ? deal.reasons : [];
     if (reasons.length) {
       reasonsBox.classList.remove("hidden");
       reasons.forEach((r) => {
@@ -2236,6 +2330,36 @@
     const intervals = Array.isArray(data.intervals) ? data.intervals : [];
     const deal = data.deal || {};
     const unit = priceUnitLabel(data.price_unit || deal.price_unit);
+    const bindHover = (target, tip) => {
+      target.appendChild(svgNode(ns, "title", null, tip));
+      target.addEventListener("mouseenter", () => {
+        hoverEl.textContent = tip;
+      });
+      target.addEventListener("mouseleave", () => {
+        hoverEl.textContent = "悬停曲线查看时段详情";
+      });
+    };
+
+    // Offline SVG diagonal hatch pattern for truncated prefix (P2-02)
+    const defs = svgNode(ns, "defs");
+    const hatch = svgNode(ns, "pattern", {
+      id: "trend-trunc-hatch",
+      patternUnits: "userSpaceOnUse",
+      width: 8,
+      height: 8,
+    });
+    hatch.appendChild(
+      svgNode(ns, "rect", { x: 0, y: 0, width: 8, height: 8, fill: theme.truncBg })
+    );
+    hatch.appendChild(
+      svgNode(ns, "path", {
+        d: "M0,8 L8,0 M-2,2 L2,-2 M6,10 L10,6",
+        stroke: theme.truncStroke,
+        "stroke-width": 1.2,
+      })
+    );
+    defs.appendChild(hatch);
+    svg.appendChild(defs);
 
     // Background frame
     svg.appendChild(
@@ -2250,74 +2374,104 @@
       })
     );
 
-    // Highlight unobserved gaps (> 60s) honestly as blank intervals
+    // Normalize intervals into clipped [s, e] entries strictly within [t0, t1]
+    const normIntervals = [];
+    intervals.forEach((item) => {
+      const rawS = Date.parse(item.start);
+      const rawE = Date.parse(item.end);
+      if (!Number.isFinite(rawS) || !Number.isFinite(rawE) || rawE <= rawS) return;
+      const s = Math.max(t0, Math.min(t1, rawS));
+      const e = Math.max(t0, Math.min(t1, rawE));
+      if (e <= s) return;
+      const isPriced =
+        item.availability === "available" && item.price !== null && item.price !== undefined;
+      const numPrice = isPriced ? Number(item.price) : null;
+      normIntervals.push({
+        item,
+        s,
+        e,
+        isPriced: Boolean(isPriced && numPrice !== null && Number.isFinite(numPrice)),
+        numPrice: numPrice !== null && Number.isFinite(numPrice) ? numPrice : null,
+      });
+    });
+
+    // Separate truncated prefix ("较早区间未展示") from unobserved gaps (P2-02)
     const gaps = [];
     let cursor = t0;
-    if (data.truncated && intervals.length) {
-      const firstStart = Date.parse(intervals[0].start);
-      if (Number.isFinite(firstStart) && firstStart > t0) {
+    let truncPrefix = null;
+    if (data.truncated && normIntervals.length) {
+      const firstStart = normIntervals[0].s;
+      if (firstStart > t0) {
         const tx = xOf(firstStart);
-        const tw = Math.max(1.5, tx - padL);
-        const truncRect = svgNode(ns, "rect", {
-          x: padL.toFixed(2),
-          y: padT,
-          width: tw.toFixed(2),
-          height: plotH,
-          fill: theme.gap,
-          "fill-opacity": 0.9,
-        });
-        const tip = `早期轨迹已按 2000 段上限截断省略（上方均价 / P20 / 覆盖率仍按完整窗口计算）`;
-        truncRect.appendChild(svgNode(ns, "title", null, tip));
-        truncRect.addEventListener("mouseenter", () => {
-          hoverEl.textContent = tip;
-        });
-        truncRect.addEventListener("mouseleave", () => {
-          hoverEl.textContent = "悬停曲线查看时段详情";
-        });
-        svg.appendChild(truncRect);
+        const tw = Math.max(0, tx - padL);
+        const tip = `较早区间未展示：${formatDateTime(data.window_start, true)} ~ ${formatDateTime(normIntervals[0].item.start, true)}（已按上限展示最近 ${intervals.length} 段，非缺测；均价 / P20 / 覆盖率仍按完整窗口计算）`;
+        truncPrefix = { x: padL, width: tw, endX: tx, tip };
+        if (tw > 0) {
+          const truncRect = svgNode(ns, "rect", {
+            x: padL.toFixed(3),
+            y: padT,
+            width: tw.toFixed(3),
+            height: plotH,
+            fill: "url(#trend-trunc-hatch)",
+            "data-kind": "truncated-prefix",
+          });
+          bindHover(truncRect, tip);
+          svg.appendChild(truncRect);
+          svg.appendChild(
+            svgNode(ns, "line", {
+              x1: tx.toFixed(3),
+              y1: padT,
+              x2: tx.toFixed(3),
+              y2: plotBottom,
+              stroke: theme.truncStroke,
+              "stroke-width": 1.2,
+              "stroke-dasharray": "3 2",
+              "data-kind": "truncated-divider",
+            })
+          );
+        }
         cursor = firstStart;
       }
     }
 
-    intervals.forEach((item) => {
-      const s = Date.parse(item.start);
-      const e = Date.parse(item.end);
-      if (Number.isFinite(s) && s - cursor > 60000) {
-        gaps.push([cursor, s]);
+    // Detect all true unobserved gaps (> 1s, including 2-second gaps) strictly after cursor
+    normIntervals.forEach((seg) => {
+      if (seg.s - cursor > 1000) {
+        gaps.push([cursor, seg.s]);
       }
-      if (Number.isFinite(e) && e > cursor) cursor = e;
+      if (seg.e > cursor) cursor = seg.e;
     });
-    if (t1 - cursor > 60000) {
+    if (t1 - cursor > 1000) {
       gaps.push([cursor, t1]);
     }
-    gaps.forEach(([gs, ge]) => {
-      const gx = xOf(gs);
-      const gw = Math.max(1.5, Math.min(plotRight, xOf(ge)) - gx);
-      const gapRect = svgNode(ns, "rect", {
-        x: gx.toFixed(2),
-        y: padT,
-        width: gw.toFixed(2),
-        height: plotH,
-        fill: theme.gap,
-        "fill-opacity": 0.85,
+
+    const denseMode = normIntervals.length > 240;
+    const plotHitTargets = [];
+
+    if (!denseMode) {
+      gaps.forEach(([gs, ge]) => {
+        const gx = xOf(gs);
+        const geX = xOf(ge);
+        const gw = Math.max(0, geX - gx);
+        if (gw <= 0) return;
+        const tip = `缺测/未知：${formatDateTime(new Date(gs).toISOString(), true)} ~ ${formatDateTime(new Date(ge).toISOString(), true)}（${formatDurationSeconds((ge - gs) / 1000)}，不填零）`;
+        const gapRect = svgNode(ns, "rect", {
+          x: gx.toFixed(3),
+          y: padT,
+          width: gw.toFixed(3),
+          height: plotH,
+          fill: theme.gap,
+          "fill-opacity": 0.9,
+          "data-kind": "gap-seg",
+        });
+        bindHover(gapRect, tip);
+        svg.appendChild(gapRect);
       });
-      const tip = `缺测/未知：${formatDateTime(new Date(gs).toISOString(), true)} ~ ${formatDateTime(new Date(ge).toISOString(), true)}（${formatDurationSeconds((ge - gs) / 1000)}，不填零）`;
-      gapRect.appendChild(svgNode(ns, "title", null, tip));
-      gapRect.addEventListener("mouseenter", () => {
-        hoverEl.textContent = tip;
-      });
-      gapRect.addEventListener("mouseleave", () => {
-        hoverEl.textContent = "悬停曲线查看时段详情";
-      });
-      svg.appendChild(gapRect);
-    });
+    }
 
     const priceValues = [];
-    intervals.forEach((item) => {
-      if (item.availability === "available" && item.price !== null && item.price !== undefined) {
-        const n = Number(item.price);
-        if (Number.isFinite(n)) priceValues.push(n);
-      }
+    normIntervals.forEach((seg) => {
+      if (seg.isPriced && seg.numPrice !== null) priceValues.push(seg.numPrice);
     });
     [deal.weighted_mean, deal.p20, deal.current_price].forEach((raw) => {
       if (raw !== null && raw !== undefined) {
@@ -2325,6 +2479,126 @@
         if (Number.isFinite(n)) priceValues.push(n);
       }
     });
+
+    // Build pixel-column buckets when dense (> 240 segments) to stay smooth while preserving gaps/status (P2-03)
+    const numCols = Math.ceil(plotW);
+    const buckets = denseMode ? new Array(numCols).fill(null) : null;
+    if (denseMode && buckets) {
+      const getBucket = (col) => {
+        if (!buckets[col]) {
+          const colX0 = padL + col;
+          const colX1 = Math.min(plotRight, colX0 + 1);
+          buckets[col] = {
+            col,
+            colX0,
+            colX1,
+            minX: colX1,
+            maxX: colX0,
+            count: 0,
+            firstStart: Infinity,
+            lastEnd: -Infinity,
+            pricedCount: 0,
+            pricedMin: Infinity,
+            pricedMax: -Infinity,
+            pricedMinX: colX1,
+            pricedMaxX: colX0,
+            firstPricedS: Infinity,
+            lastPricedE: -Infinity,
+            lastPricedVal: null,
+            firstPricedVal: null,
+            hasUnavailable: false,
+            hasUnpriced: false,
+            hasGap: false,
+            gapMinX: colX1,
+            gapMaxX: colX0,
+          };
+        }
+        return buckets[col];
+      };
+
+      normIntervals.forEach((seg) => {
+        const x1 = xOf(seg.s);
+        const x2 = xOf(seg.e);
+        const cStart = Math.max(0, Math.min(numCols - 1, Math.floor(x1 - padL)));
+        const cEnd = Math.max(cStart, Math.min(numCols - 1, Math.floor(Math.max(x1, x2 - 1e-9) - padL)));
+        for (let c = cStart; c <= cEnd; c++) {
+          const b = getBucket(c);
+          const cx1 = Math.max(b.colX0, x1);
+          const cx2 = Math.min(b.colX1, x2);
+          b.minX = Math.min(b.minX, cx1);
+          b.maxX = Math.max(b.maxX, cx2);
+          b.count += 1;
+          if (seg.s < b.firstStart) b.firstStart = seg.s;
+          if (seg.e > b.lastEnd) b.lastEnd = seg.e;
+          if (seg.isPriced && seg.numPrice !== null) {
+            b.pricedCount += 1;
+            if (seg.numPrice < b.pricedMin) b.pricedMin = seg.numPrice;
+            if (seg.numPrice > b.pricedMax) b.pricedMax = seg.numPrice;
+            b.pricedMinX = Math.min(b.pricedMinX, cx1);
+            b.pricedMaxX = Math.max(b.pricedMaxX, cx2);
+            if (seg.s < b.firstPricedS) {
+              b.firstPricedS = seg.s;
+              b.firstPricedVal = seg.numPrice;
+            }
+            if (seg.e > b.lastPricedE) {
+              b.lastPricedE = seg.e;
+              b.lastPricedVal = seg.numPrice;
+            }
+          } else if (seg.item.availability === "unavailable") {
+            b.hasUnavailable = true;
+          } else if (seg.item.availability === "available") {
+            b.hasUnpriced = true;
+          }
+        }
+      });
+
+      gaps.forEach(([gs, ge]) => {
+        const gx1 = xOf(gs);
+        const gx2 = xOf(ge);
+        const cStart = Math.max(0, Math.min(numCols - 1, Math.floor(gx1 - padL)));
+        const cEnd = Math.max(cStart, Math.min(numCols - 1, Math.floor(Math.max(gx1, gx2 - 1e-9) - padL)));
+        for (let c = cStart; c <= cEnd; c++) {
+          const b = getBucket(c);
+          b.hasGap = true;
+          b.gapMinX = Math.min(b.gapMinX, Math.max(b.colX0, gx1));
+          b.gapMaxX = Math.max(b.gapMaxX, Math.min(b.colX1, gx2));
+          if (gs < b.firstStart) b.firstStart = gs;
+          if (ge > b.lastEnd) b.lastEnd = ge;
+        }
+      });
+
+      buckets.forEach((b) => {
+        if (!b || !b.hasGap) return;
+        const gw = Math.max(0, b.gapMaxX - b.gapMinX);
+        if (gw > 0) {
+          svg.appendChild(
+            svgNode(ns, "rect", {
+              x: b.gapMinX.toFixed(3),
+              y: padT,
+              width: gw.toFixed(3),
+              height: plotH,
+              fill: theme.gap,
+              "fill-opacity": 0.9,
+              "data-kind": "gap-marker",
+            })
+          );
+        }
+        // Preserve visibility of sub-pixel gaps inside a dense column without exceeding column bounds
+        if (gw < 0.8) {
+          svg.appendChild(
+            svgNode(ns, "rect", {
+              x: b.colX0.toFixed(3),
+              y: padT,
+              width: (b.colX1 - b.colX0).toFixed(3),
+              height: 5,
+              fill: theme.axisLine,
+              "fill-opacity": 0.75,
+              "data-kind": "gap-tick",
+            })
+          );
+        }
+      });
+    }
 
     if (!priceValues.length) {
       svg.appendChild(
@@ -2390,90 +2664,190 @@
         );
       }
 
-      // Draw step price segments (strictly disconnected across gaps / unavailable / unpriced)
-      let prevPricedEnd = null;
-      let prevPricedY = null;
-      intervals.forEach((item) => {
-        const s = Date.parse(item.start);
-        const e = Date.parse(item.end);
-        if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return;
-        const isPriced =
-          item.availability === "available" && item.price !== null && item.price !== undefined;
-        if (!isPriced) {
-          prevPricedEnd = null;
-          prevPricedY = null;
-          return;
-        }
-        const val = Number(item.price);
-        if (!Number.isFinite(val)) {
-          prevPricedEnd = null;
-          prevPricedY = null;
-          return;
-        }
-        const x1 = xOf(s);
-        const x2 = Math.min(plotRight, Math.max(x1 + 1.2, xOf(e)));
-        const y = yOf(val);
-        const w = Math.max(0.8, x2 - x1);
+      if (!denseMode) {
+        // Sparse mode: clip visible lines strictly to exact [xOf(s), xOf(e)] (zero overshoot, P2-03)
+        let prevPricedEnd = null;
+        let prevPricedY = null;
+        normIntervals.forEach((seg) => {
+          const { item, s, e, isPriced, numPrice } = seg;
+          if (!isPriced || numPrice === null) {
+            prevPricedEnd = null;
+            prevPricedY = null;
+            return;
+          }
+          const x1 = xOf(s);
+          const x2 = xOf(e);
+          const y = yOf(numPrice);
+          const w = Math.max(0, x2 - x1);
 
-        // Subtle area fill under valid priced segment
-        svg.appendChild(
-          svgNode(ns, "rect", {
-            x: x1.toFixed(2),
-            y: y.toFixed(2),
-            width: w.toFixed(2),
-            height: Math.max(0, plotBottom - y).toFixed(2),
-            fill: theme.line,
-            "fill-opacity": 0.1,
-          })
-        );
+          if (w > 0) {
+            svg.appendChild(
+              svgNode(ns, "rect", {
+                x: x1.toFixed(3),
+                y: y.toFixed(2),
+                width: w.toFixed(3),
+                height: Math.max(0, plotBottom - y).toFixed(2),
+                fill: theme.line,
+                "fill-opacity": 0.1,
+                "data-kind": "price-area",
+              })
+            );
+          }
 
-        // Vertical connector ONLY when touching (<= 1s clock seam)
-        if (prevPricedEnd !== null && prevPricedY !== null && Math.abs(s - prevPricedEnd) <= 1000) {
+          // Vertical connector ONLY when touching (<= 1s clock seam)
+          if (prevPricedEnd !== null && prevPricedY !== null && Math.abs(s - prevPricedEnd) <= 1000) {
+            svg.appendChild(
+              svgNode(ns, "line", {
+                x1: x1.toFixed(3),
+                y1: prevPricedY.toFixed(2),
+                x2: x1.toFixed(3),
+                y2: y.toFixed(2),
+                stroke: theme.line,
+                "stroke-width": 2,
+                "data-kind": "price-conn",
+              })
+            );
+          }
+
           svg.appendChild(
             svgNode(ns, "line", {
-              x1: x1.toFixed(2),
-              y1: prevPricedY.toFixed(2),
-              x2: x1.toFixed(2),
+              x1: x1.toFixed(3),
+              y1: y.toFixed(2),
+              x2: x2.toFixed(3),
               y2: y.toFixed(2),
               stroke: theme.line,
-              "stroke-width": 2,
+              "stroke-width": 2.4,
+              "stroke-linecap": "butt",
+              "data-kind": "price-seg",
             })
           );
-        }
 
-        svg.appendChild(
-          svgNode(ns, "line", {
-            x1: x1.toFixed(2),
-            y1: y.toFixed(2),
-            x2: x2.toFixed(2),
-            y2: y.toFixed(2),
-            stroke: theme.line,
-            "stroke-width": 2.4,
-            "stroke-linecap": "butt",
-          })
-        );
+          const tip = `${formatDateTime(item.start, true)} ~ ${formatDateTime(item.end, true)}（${formatDurationSeconds((e - s) / 1000)}）· 有货实价 ${formatYuan(item.price)} ${unit}`;
+          const hitW = Math.min(plotW, Math.max(6, w));
+          const hitX = Math.max(padL, Math.min(x1, plotRight - hitW));
+          const hitRect = svgNode(ns, "rect", {
+            x: hitX.toFixed(3),
+            y: padT,
+            width: Math.max(1, hitW).toFixed(3),
+            height: plotH,
+            fill: "transparent",
+            "data-kind": "hit",
+          });
+          bindHover(hitRect, tip);
+          plotHitTargets.push(hitRect);
 
-        const tip = `${formatDateTime(item.start, true)} ~ ${formatDateTime(item.end, true)}（${formatDurationSeconds((e - s) / 1000)}）· 有货实价 ${formatYuan(item.price)} ${unit}`;
-        const hitW = Math.min(plotRight - x1, Math.max(6, w));
-        const hitRect = svgNode(ns, "rect", {
-          x: x1.toFixed(2),
-          y: padT,
-          width: Math.max(1, hitW).toFixed(2),
-          height: plotH,
-          fill: "transparent",
+          prevPricedEnd = e;
+          prevPricedY = y;
         });
-        hitRect.appendChild(svgNode(ns, "title", null, tip));
-        hitRect.addEventListener("mouseenter", () => {
-          hoverEl.textContent = tip;
-        });
-        hitRect.addEventListener("mouseleave", () => {
-          hoverEl.textContent = "悬停曲线查看时段详情";
-        });
-        svg.appendChild(hitRect);
+      } else if (buckets) {
+        // Dense mode: per-pixel-column aggregation strictly bounded to real [pricedMinX, pricedMaxX]
+        let prevBucket = null;
+        buckets.forEach((b) => {
+          if (!b) {
+            prevBucket = null;
+            return;
+          }
+          if (b.pricedCount > 0) {
+            const x1 = b.pricedMinX;
+            const x2 = Math.max(x1, b.pricedMaxX);
+            const w = Math.max(0, x2 - x1);
+            const yTop = yOf(b.pricedMax);
+            const yBot = yOf(b.pricedMin);
 
-        prevPricedEnd = e;
-        prevPricedY = y;
-      });
+            if (w > 0) {
+              svg.appendChild(
+                svgNode(ns, "rect", {
+                  x: x1.toFixed(3),
+                  y: yTop.toFixed(2),
+                  width: w.toFixed(3),
+                  height: Math.max(0, plotBottom - yTop).toFixed(2),
+                  fill: theme.line,
+                  "fill-opacity": 0.1,
+                  "data-kind": "price-area",
+                })
+              );
+            }
+
+            if (
+              prevBucket &&
+              prevBucket.pricedCount > 0 &&
+              !prevBucket.hasGap &&
+              !prevBucket.hasUnavailable &&
+              !prevBucket.hasUnpriced &&
+              !b.hasGap &&
+              !b.hasUnavailable &&
+              !b.hasUnpriced &&
+              Math.abs(b.firstPricedS - prevBucket.lastPricedE) <= 1000 &&
+              prevBucket.lastPricedVal !== null &&
+              b.firstPricedVal !== null
+            ) {
+              svg.appendChild(
+                svgNode(ns, "line", {
+                  x1: x1.toFixed(3),
+                  y1: yOf(prevBucket.lastPricedVal).toFixed(2),
+                  x2: x1.toFixed(3),
+                  y2: yOf(b.firstPricedVal).toFixed(2),
+                  stroke: theme.line,
+                  "stroke-width": 1.6,
+                  "data-kind": "price-conn",
+                })
+              );
+            }
+
+            if (b.pricedMax > b.pricedMin) {
+              const cx = (x1 + x2) / 2;
+              svg.appendChild(
+                svgNode(ns, "line", {
+                  x1: cx.toFixed(3),
+                  y1: yTop.toFixed(2),
+                  x2: cx.toFixed(3),
+                  y2: yBot.toFixed(2),
+                  stroke: theme.line,
+                  "stroke-width": Math.max(1, Math.min(2, w || 1)).toFixed(2),
+                  "data-kind": "price-agg",
+                })
+              );
+            } else {
+              svg.appendChild(
+                svgNode(ns, "line", {
+                  x1: x1.toFixed(3),
+                  y1: yTop.toFixed(2),
+                  x2: x2.toFixed(3),
+                  y2: yTop.toFixed(2),
+                  stroke: theme.line,
+                  "stroke-width": 2.4,
+                  "stroke-linecap": "butt",
+                  "data-kind": "price-agg",
+                })
+              );
+            }
+          }
+
+          const stateNotes = [];
+          if (b.pricedCount > 0) {
+            const pText =
+              b.pricedMin === b.pricedMax
+                ? `${formatYuan(b.pricedMin)} ${unit}`
+                : `${formatYuan(b.pricedMin)} ~ ${formatYuan(b.pricedMax)} ${unit}`;
+            stateNotes.push(`实价 ${pText}`);
+          }
+          if (b.hasUnpriced) stateNotes.push("含无实价");
+          if (b.hasUnavailable) stateNotes.push("含确认缺货");
+          if (b.hasGap) stateNotes.push("含缺测留白");
+          const tip = `${formatDateTime(new Date(b.firstStart).toISOString(), true)} ~ ${formatDateTime(new Date(b.lastEnd).toISOString(), true)}（聚合 ${b.count} 段）· ${stateNotes.join(" / ")}`;
+          const hitRect = svgNode(ns, "rect", {
+            x: b.colX0.toFixed(3),
+            y: padT,
+            width: Math.max(1, b.colX1 - b.colX0).toFixed(3),
+            height: plotH,
+            fill: "transparent",
+            "data-kind": "hit",
+          });
+          bindHover(hitRect, tip);
+          plotHitTargets.push(hitRect);
+          prevBucket = b;
+        });
+      }
 
       // Reference lines: Weighted Mean & P20
       const meanVal = deal.weighted_mean !== null && deal.weighted_mean !== undefined ? Number(deal.weighted_mean) : null;
@@ -2542,6 +2916,9 @@
         );
       }
 
+      // Append separate hover overlay after visible strokes
+      plotHitTargets.forEach((h) => svg.appendChild(h));
+
       // Current price marker at window right edge
       if (deal.current_price !== null && deal.current_price !== undefined) {
         const curVal = Number(deal.current_price);
@@ -2591,31 +2968,84 @@
       )
     );
 
-    intervals.forEach((item) => {
-      const s = Date.parse(item.start);
-      const e = Date.parse(item.end);
-      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return;
-      const meta = intervalStatusMeta(item, theme);
-      const sx = xOf(s);
-      const sw = Math.max(1, Math.min(plotRight, xOf(e)) - sx);
-      const bar = svgNode(ns, "rect", {
-        x: sx.toFixed(2),
+    if (truncPrefix && truncPrefix.width > 0) {
+      const truncTrack = svgNode(ns, "rect", {
+        x: truncPrefix.x.toFixed(3),
         y: trackY,
-        width: sw.toFixed(2),
+        width: truncPrefix.width.toFixed(3),
         height: trackH,
-        fill: meta.color,
+        fill: "url(#trend-trunc-hatch)",
+        "data-kind": "truncated-track",
       });
-      const priceText = item.price !== null && item.price !== undefined ? ` · ${formatYuan(item.price)} ${unit}` : "";
-      const tip = `${formatDateTime(item.start, true)} ~ ${formatDateTime(item.end, true)}（${formatDurationSeconds((e - s) / 1000)}）· ${meta.label}${priceText}`;
-      bar.appendChild(svgNode(ns, "title", null, tip));
-      bar.addEventListener("mouseenter", () => {
-        hoverEl.textContent = tip;
+      bindHover(truncTrack, truncPrefix.tip);
+      svg.appendChild(truncTrack);
+    }
+
+    if (!denseMode) {
+      const statusHits = [];
+      normIntervals.forEach((seg) => {
+        const { item, s, e } = seg;
+        const meta = intervalStatusMeta(item, theme);
+        const sx = xOf(s);
+        const ex = xOf(e);
+        const sw = Math.max(0, ex - sx);
+        const bar = svgNode(ns, "rect", {
+          x: sx.toFixed(3),
+          y: trackY,
+          width: sw.toFixed(3),
+          height: trackH,
+          fill: meta.color,
+          "data-kind": "status-seg",
+        });
+        const priceText =
+          item.price !== null && item.price !== undefined
+            ? ` · ${formatYuan(item.price)} ${unit}`
+            : "";
+        const tip = `${formatDateTime(item.start, true)} ~ ${formatDateTime(item.end, true)}（${formatDurationSeconds((e - s) / 1000)}）· ${meta.label}${priceText}`;
+        svg.appendChild(bar);
+
+        const hitW = Math.min(plotW, Math.max(6, sw));
+        const hitX = Math.max(padL, Math.min(sx, plotRight - hitW));
+        const sHit = svgNode(ns, "rect", {
+          x: hitX.toFixed(3),
+          y: trackY,
+          width: Math.max(1, hitW).toFixed(3),
+          height: trackH,
+          fill: "transparent",
+          "data-kind": "status-hit",
+        });
+        bindHover(sHit, tip);
+        statusHits.push(sHit);
       });
-      bar.addEventListener("mouseleave", () => {
-        hoverEl.textContent = "悬停曲线查看时段详情";
+      statusHits.forEach((h) => svg.appendChild(h));
+    } else if (buckets) {
+      buckets.forEach((b) => {
+        if (!b) return;
+        const bands = [];
+        if (b.pricedCount > 0) bands.push(theme.greenSolid);
+        if (b.hasUnpriced) bands.push(theme.yellowSolid);
+        if (b.hasUnavailable) bands.push(theme.redSolid);
+        if (b.hasGap) bands.push(theme.trackBg);
+        if (!bands.length) return;
+        const sx = b.hasGap ? Math.min(b.minX, b.gapMinX) : b.minX;
+        const ex = b.hasGap ? Math.max(b.maxX, b.gapMaxX) : b.maxX;
+        const sw = Math.max(0, Math.min(b.colX1, ex) - Math.max(b.colX0, sx));
+        if (sw <= 0) return;
+        const bandH = trackH / bands.length;
+        bands.forEach((color, idx) => {
+          svg.appendChild(
+            svgNode(ns, "rect", {
+              x: Math.max(b.colX0, sx).toFixed(3),
+              y: (trackY + idx * bandH).toFixed(2),
+              width: sw.toFixed(3),
+              height: bandH.toFixed(2),
+              fill: color,
+              "data-kind": "status-agg",
+            })
+          );
+        });
       });
-      svg.appendChild(bar);
-    });
+    }
 
     // X-axis ticks
     const xTicks = 5;
@@ -2656,15 +3086,14 @@
     el("trend-window-range").textContent =
       `窗口 ${formatDateTime(data.window_start, true)} ~ ${formatDateTime(data.window_end, true)}`;
 
+    const intervals = Array.isArray(data.intervals) ? data.intervals : [];
     const noteEl = el("trend-note");
     if (data.truncated) {
-      noteEl.textContent = "已按上限展示最新 2000 段曲线轨迹，早期省略区已在画布左侧灰显标注；上方均价 / P20 / 覆盖率仍基于完整窗口计算。";
+      noteEl.textContent = `已展示最近 ${intervals.length} 段轨迹，较早区间未展示（已在画布左侧斜纹标注，非缺测）；上方均价 / P20 / 覆盖率仍基于完整窗口计算。`;
       noteEl.classList.remove("hidden");
     } else {
       noteEl.classList.add("hidden");
     }
-
-    const intervals = Array.isArray(data.intervals) ? data.intervals : [];
     if (!intervals.length) {
       const tr = document.createElement("tr");
       const td = node("td", "empty-cell", "该窗口内暂无已落库的观测区间");
@@ -2794,7 +3223,10 @@
     state.trend.renderedData = data;
     state.trend.renderedAt = formatDateTime(new Date().toISOString());
     const unit = priceUnitLabel(data.price_unit);
-    el("trend-subtitle").textContent = `配置 ${data.config_hash} · 历史口径 ${unit} · 共 ${data.intervals.length} 段归一化区间`;
+    const segLabel = data.truncated
+      ? `已展示最近 ${data.intervals.length} 段（较早区间未展示）`
+      : `共 ${data.intervals.length} 段归一化区间`;
+    el("trend-subtitle").textContent = `配置 ${data.config_hash} · 历史口径 ${unit} · ${segLabel}`;
     renderTrendSummary(data);
     renderTrendSvg(data);
     renderTrendTable(data);

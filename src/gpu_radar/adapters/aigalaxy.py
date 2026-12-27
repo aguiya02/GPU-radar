@@ -235,14 +235,26 @@ def parse_aigalaxy_offers(
     *,
     districts: dict[str, str],
     fetched_at: datetime,
+    stock_fetched_at: datetime | None = None,
+    price_fetched_at: datetime | None = None,
     ttl_seconds: int = AIGALAXY_DEFAULT_TTL_SECONDS,
+    stock_ttl_seconds: int | None = None,
+    price_ttl_seconds: int | None = None,
     deep_link: str | None = None,
     status_code: int = 200,
 ) -> tuple[GPUOffer, ...]:
     """Parse AI Galaxy selector + priceinfo responses into `PUBLIC × S3 × P2` offers."""
-    if fetched_at.utcoffset() is None:
-        raise ValueError("fetched_at must have a timezone")
-    if ttl_seconds <= 0:
+    effective_stock_at = fetched_at if stock_fetched_at is None else stock_fetched_at
+    effective_price_at = fetched_at if price_fetched_at is None else price_fetched_at
+    if (
+        fetched_at.utcoffset() is None
+        or effective_stock_at.utcoffset() is None
+        or effective_price_at.utcoffset() is None
+    ):
+        raise ValueError("fetched_at, stock_fetched_at, and price_fetched_at must have a timezone")
+    effective_stock_ttl = ttl_seconds if stock_ttl_seconds is None else stock_ttl_seconds
+    effective_price_ttl = ttl_seconds if price_ttl_seconds is None else price_ttl_seconds
+    if ttl_seconds <= 0 or effective_stock_ttl <= 0 or effective_price_ttl <= 0:
         raise ValueError("ttl_seconds must be positive")
     if (
         _as_exact_int(selector_payload.get("status")) != 0
@@ -269,7 +281,10 @@ def parse_aigalaxy_offers(
     ):
         raise AdapterError(status_code=status_code)
 
-    expires_at = fetched_at + timedelta(seconds=ttl_seconds)
+    stock_expires_at = effective_stock_at + timedelta(seconds=effective_stock_ttl)
+    price_expires_at = effective_price_at + timedelta(seconds=effective_price_ttl)
+    expires_at = min(stock_expires_at, price_expires_at)
+    offer_fetched_at = min(fetched_at, effective_stock_at, effective_price_at)
     offers: list[GPUOffer] = []
 
     for raw_gpu_obj in all_gputypes:
@@ -430,9 +445,9 @@ def parse_aigalaxy_offers(
                     price_cny_per_gpu_hour=hourly_raw,
                     total_cny_per_hour=total_hourly,
                     extra_costs=_INCLUDED_EXTRAS,
-                    stock_expires_at=expires_at,
-                    price_expires_at=expires_at,
-                    fetched_at=fetched_at,
+                    stock_expires_at=stock_expires_at,
+                    price_expires_at=price_expires_at,
+                    fetched_at=offer_fetched_at,
                     expires_at=expires_at,
                     disk_note=AIGALAXY_DISK_NOTE,
                     deep_link=deep_link,
@@ -456,10 +471,19 @@ class AigalaxyAdapter(ReadOnlyAdapter):
         priceinfo_url: str = AIGALAXY_PRICEINFO_URL,
         deep_link: str | None = None,
         ttl_seconds: int = AIGALAXY_DEFAULT_TTL_SECONDS,
+        stock_ttl_seconds: int | None = None,
+        price_ttl_seconds: int | None = None,
         options_cache_ttl_seconds: int = AIGALAXY_OPTIONS_CACHE_TTL_SECONDS,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
-        if ttl_seconds <= 0 or options_cache_ttl_seconds <= 0:
+        eff_stock_ttl = ttl_seconds if stock_ttl_seconds is None else stock_ttl_seconds
+        eff_price_ttl = ttl_seconds if price_ttl_seconds is None else price_ttl_seconds
+        if (
+            ttl_seconds <= 0
+            or eff_stock_ttl <= 0
+            or eff_price_ttl <= 0
+            or options_cache_ttl_seconds <= 0
+        ):
             raise ValueError("TTL values must be positive")
         self._client = client
         self._selector_url = selector_url
@@ -467,6 +491,8 @@ class AigalaxyAdapter(ReadOnlyAdapter):
         self._priceinfo_url = priceinfo_url
         self._deep_link = deep_link
         self._ttl_seconds = ttl_seconds
+        self._stock_ttl_seconds = eff_stock_ttl
+        self._price_ttl_seconds = eff_price_ttl
         self._options_cache_ttl_seconds = options_cache_ttl_seconds
         self._clock = clock
         self._districts_cache: tuple[dict[str, str], datetime] | None = None
@@ -558,13 +584,19 @@ class AigalaxyAdapter(ReadOnlyAdapter):
 
         districts = await self._resolve_districts()
         selector_payload = await self._post_json(self._selector_url)
+        stock_fetched_at = self._clock()
         priceinfo_payload = await self._post_json(self._priceinfo_url)
+        price_fetched_at = self._clock()
         offers = parse_aigalaxy_offers(
             selector_payload,
             priceinfo_payload,
             districts=districts,
-            fetched_at=self._clock(),
+            fetched_at=min(stock_fetched_at, price_fetched_at),
+            stock_fetched_at=stock_fetched_at,
+            price_fetched_at=price_fetched_at,
             ttl_seconds=self._ttl_seconds,
+            stock_ttl_seconds=self._stock_ttl_seconds,
+            price_ttl_seconds=self._price_ttl_seconds,
             deep_link=self._deep_link,
         )
         if query.region not in {"", "all"}:

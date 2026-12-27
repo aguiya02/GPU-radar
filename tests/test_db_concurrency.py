@@ -70,7 +70,8 @@ async def test_unique_constraints_and_money(tmp_path: Path) -> None:
             await db.transaction(("INSERT INTO orders VALUES('3','i',1,'active')", ()))
         for sql in (
             "INSERT INTO budget_ledger VALUES('e',NULL,1,'pending')",
-            "INSERT INTO notifications VALUES('e','r','c','wechat','P1','{}','pending',0,'now')",
+            "INSERT INTO notifications(event_id,recipient_id,channel,group_name,priority,"
+            "message,status,attempts,due) VALUES('e','r','c','wechat','P1','{}','pending',0,'now')",
         ):
             await db.transaction((sql, ()))
             with pytest.raises(sqlite3.IntegrityError):

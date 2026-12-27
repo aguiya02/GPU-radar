@@ -45,7 +45,7 @@ from gpu_radar.core.scheduler import (
     validate_identifier_alias,
 )
 from gpu_radar.db.writer import Statement, Writer, event, invalidate_history, stamp
-from gpu_radar.notifier.base import DeliveryPlan, Notification
+from gpu_radar.notifier.base import DeliveryGroup, DeliveryPlan, Notification
 from gpu_radar.notifier.desktop import DesktopToastChannel, is_desktop_toast_supported
 from gpu_radar.notifier.queue import Limit, NotificationQueue, Quiet, Review, enqueue_sql
 from gpu_radar.notifier.queue import Priority as NoticePriority
@@ -213,7 +213,12 @@ class Runtime:
         self.poll_error = False
 
     def notifications(self) -> dict[str, dict[str, object]]:
-        return {k: dict(v) for k, v in self._notification_info.items()}
+        info = {k: dict(v) for k, v in self._notification_info.items()}
+        for name, group in info.items():
+            group["queue_status"] = (
+                self.queue.group_status(DeliveryGroup(name)) if self.queue else "disabled"
+            )
+        return info
 
     async def recheck(self, message: Notification) -> Review | bool | None:
         async with self.board.lock:
@@ -603,9 +608,10 @@ def _build_app(
                     client, clock=clock, deep_link=AIGALAXY_CONSOLE_URL
                 )
                 sources[default_xiangongyun_query()] = XiangongyunAdapter(client, clock=clock)
-                compshare = CompShareConfig.from_settings(config)
+                alias = config.compshare_account_alias
+                compshare = CompShareConfig.from_settings(config, account_id=alias)
                 if compshare:
-                    sources[default_compshare_query()] = CompShareAdapter(
+                    sources[default_compshare_query(account_id=alias)] = CompShareAdapter(
                         client, compshare, clock=clock
                     )
                 wechat = WeChatSandboxConfig.from_settings(config)

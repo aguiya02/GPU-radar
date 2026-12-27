@@ -291,3 +291,92 @@ async def test_recheck_after_each_token(stop_at: int) -> None:
         with pytest.raises(ValueError, match="expired"):
             await channel.send_checked(_sample_message(), check)
         assert posts == stop_at - 1
+
+
+@pytest.mark.asyncio
+async def test_p2_05_wechat_platform_labels_cover_all_registered_hosts_and_live_platforms() -> None:
+    from gpu_radar.adapters.aigalaxy import AIGALAXY_CONSOLE_URL
+    from gpu_radar.adapters.compshare import COMPSHARE_CONSOLE_URL
+    from gpu_radar.adapters.gpuhome import GPUHOME_MARKET_URL
+    from gpu_radar.adapters.matpool import MATPOOL_MARKET_URL
+    from gpu_radar.adapters.xiangongyun import XIANGONGYUN_CONSOLE_URL
+    from gpu_radar.core.models import validate_deep_link
+    from gpu_radar.notifier.wechat_sandbox import platform_label
+
+    registered_hosts = (
+        "matpool.com",
+        "www.matpool.com",
+        "compshare.cn",
+        "www.compshare.cn",
+        "console.compshare.cn",
+        "aliyun.com",
+        "www.aliyun.com",
+        "ecs.console.aliyun.com",
+        "cloud.tencent.com",
+        "console.cloud.tencent.com",
+        "autodl.com",
+        "www.autodl.com",
+        "gpuhome.cc",
+        "www.gpuhome.cc",
+        "ai-galaxy.cn",
+        "www.ai-galaxy.cn",
+        "gpu.ai-galaxy.com",
+        "gpu.ai-galaxy.cn",
+        "xiangongyun.com",
+        "www.xiangongyun.com",
+        "suanjiayun.com",
+        "www.suanjiayun.com",
+        "gpugeek.com",
+        "www.gpugeek.com",
+        "gpushare.com",
+        "www.gpushare.com",
+        "virtaicloud.com",
+        "www.virtaicloud.com",
+    )
+    for host in registered_hosts:
+        url = validate_deep_link(f"https://{host}/")
+        assert platform_label(url) != "GPU Radar", host
+
+    cases = [
+        (MATPOOL_MARKET_URL, "矩池云", "RTX 3090 × 1", "预计 3.70 元"),
+        (COMPSHARE_CONSOLE_URL, "优云智算", "RTX 4090 × 1", "预计 4.20 元"),
+        (GPUHOME_MARKET_URL, "智川云", "RTX 5090 × 1", "预计 5.96 元"),
+        (AIGALAXY_CONSOLE_URL, "智星云", "A100 × 1", "预计 5.50 元"),
+        ("https://ai-galaxy.cn/", "智星云", "A100 × 1", "预计 5.50 元"),
+        ("https://www.ai-galaxy.cn/", "智星云", "A100 × 1", "预计 5.50 元"),
+        ("https://gpu.ai-galaxy.cn/", "智星云", "A100 × 1", "预计 5.50 元"),
+        (XIANGONGYUN_CONSOLE_URL, "仙宫云", "RTX 4090 × 1", "预计 6.20 元"),
+    ]
+    captured: list[dict[str, object]] = []
+
+    def _handle_send(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(WECHAT_CREDENTIAL_URL).mock(
+            return_value=httpx.Response(200, json={"access_token": "tok-all", "expires_in": 7200})
+        )
+        mock.post(WECHAT_TEMPLATE_SEND_URL).mock(side_effect=_handle_send)
+        async with httpx.AsyncClient() as client:
+            channel = WeChatSandboxChannel(client, _wechat_config(), clock=lambda: NOW)
+            for idx, (url, _label, gpu_text, price_text) in enumerate(cases):
+                msg = Notification(
+                    event_id=f"evt-p205-{idx}",
+                    recipient_id="local",
+                    title="GPU Radar 愿望单命中",
+                    body=f"{gpu_text}，{price_text}",
+                    deep_link=url,
+                )
+                assert await channel.send(msg) is True
+
+    assert len(captured) == len(cases)
+    for payload, (url, expected_platform, expected_gpu, expected_price) in zip(
+        captured, cases, strict=True
+    ):
+        assert payload["url"] == url
+        data = payload["data"]
+        assert isinstance(data, dict)
+        assert data["platform"] == {"value": expected_platform}
+        assert data["gpu"] == {"value": expected_gpu}
+        assert data["price"] == {"value": expected_price}

@@ -411,3 +411,82 @@ async def test_p1_10_aigalaxy_enforces_depth_label_and_expansion_limits(
         parse_aigalaxy_offers(
             SAMPLE_SELECTOR, SAMPLE_PRICEINFO, districts=districts, fetched_at=NOW
         )
+
+
+@pytest.mark.asyncio
+async def test_p2_12_aigalaxy_tracks_stock_and_price_timestamps_independently() -> None:
+    current = [NOW]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == AIGALAXY_OPTIONS_URL:
+            return httpx.Response(200, json=SAMPLE_OPTIONS)
+        if url == AIGALAXY_SELECTOR_URL:
+            # Selector finishes at T0 + 1s; stock clock must capture this moment.
+            current[0] = NOW + timedelta(seconds=1)
+            return httpx.Response(200, json=SAMPLE_SELECTOR)
+        # Price endpoint is slow (+120s after stock response); must NOT renew stock TTL.
+        current[0] = NOW + timedelta(seconds=121)
+        return httpx.Response(
+            200,
+            text='{"status":0,"data":{"gpuConfigsMap":{'
+            '"GeForce RTX 4090":{"GpuMemory":24,"KvmPriceHour":1.65},'
+            '"NVIDIA A100-SXM4-40GB":{"GpuMemory":40,"KvmPriceHour":2.75}'
+            '},"price":{},"gpuMemMap":{}}}',
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = AigalaxyAdapter(client, ttl_seconds=180, clock=lambda: current[0])
+        page = await adapter.fetch_offers(default_aigalaxy_query())
+
+    live_offer = next(
+        o for o in page.offers if o.availability == Availability.AVAILABLE and o.gpu_count == 1
+    )
+    expected_stock_at = NOW + timedelta(seconds=1)
+    expected_price_at = NOW + timedelta(seconds=121)
+    assert live_offer.fetched_at == expected_stock_at
+    assert live_offer.stock_expires_at == expected_stock_at + timedelta(seconds=180)
+    assert live_offer.price_expires_at == expected_price_at + timedelta(seconds=180)
+    assert live_offer.expires_at == expected_stock_at + timedelta(seconds=180)
+
+    # Still live right when fetch completes, but expires at stock_expires_at (NOT price_expires_at).
+    assert evaluate_evidence(live_offer, now=expected_price_at).is_live
+    expired = evaluate_evidence(live_offer, now=expected_stock_at + timedelta(seconds=180))
+    assert not expired.is_live
+    assert "stock_expired_or_unknown" in expired.reasons
+    assert "snapshot_expired" in expired.reasons
+    assert "price_expired_or_unknown" not in expired.reasons
+
+    # When price response lags beyond stock TTL, offer is immediately expired upon arrival.
+    stale_offers = parse_aigalaxy_offers(
+        SAMPLE_SELECTOR,
+        SAMPLE_PRICEINFO,
+        districts=parse_aigalaxy_districts(SAMPLE_OPTIONS),
+        fetched_at=NOW,
+        stock_fetched_at=NOW,
+        price_fetched_at=NOW + timedelta(seconds=200),
+        ttl_seconds=180,
+    )
+    stale_live = next(
+        o for o in stale_offers if o.availability == Availability.AVAILABLE and o.gpu_count == 1
+    )
+    assert stale_live.expires_at == NOW + timedelta(seconds=180)
+    assert not evaluate_evidence(stale_live, now=NOW + timedelta(seconds=200)).is_live
+
+    # Separate stock/price TTLs: overall expires_at always picks the earlier expiry.
+    split_offers = parse_aigalaxy_offers(
+        SAMPLE_SELECTOR,
+        SAMPLE_PRICEINFO,
+        districts=parse_aigalaxy_districts(SAMPLE_OPTIONS),
+        fetched_at=NOW,
+        stock_fetched_at=NOW,
+        price_fetched_at=NOW + timedelta(seconds=10),
+        stock_ttl_seconds=180,
+        price_ttl_seconds=60,
+    )
+    split_live = next(
+        o for o in split_offers if o.availability == Availability.AVAILABLE and o.gpu_count == 1
+    )
+    assert split_live.stock_expires_at == NOW + timedelta(seconds=180)
+    assert split_live.price_expires_at == NOW + timedelta(seconds=70)
+    assert split_live.expires_at == NOW + timedelta(seconds=70)

@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS price_intervals (
     PRIMARY KEY(source,config_hash,starts_at)
 );
 CREATE INDEX IF NOT EXISTS ix_price_intervals_ends ON price_intervals(ends_at);
+CREATE INDEX IF NOT EXISTS ix_price_intervals_source_starts
+    ON price_intervals(source,starts_at);
+CREATE INDEX IF NOT EXISTS ix_price_intervals_source_ends
+    ON price_intervals(source,ends_at);
 CREATE INDEX IF NOT EXISTS ix_price_intervals_lookup
     ON price_intervals(source,config_hash,ends_at);
 -- Keep the v0.1 six-column table intact. Retain the unit even after a listing disappears.
@@ -76,7 +80,7 @@ CREATE TABLE IF NOT EXISTS notifications (
     event_id TEXT NOT NULL, recipient_id TEXT NOT NULL, channel TEXT NOT NULL,
     group_name TEXT NOT NULL, priority TEXT NOT NULL CHECK(priority IN ('P0','P1','P2','P3')),
     message TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-    due TEXT NOT NULL
+    due TEXT NOT NULL, accepted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_pending ON notifications(status,priority,due);
 CREATE INDEX IF NOT EXISTS ix_delivery_group ON notifications(group_name,status,priority,due);
@@ -99,6 +103,12 @@ CREATE TABLE IF NOT EXISTS channel_limits (
 CREATE TABLE IF NOT EXISTS retention_state (
     key TEXT PRIMARY KEY, value INTEGER NOT NULL
 );
+-- Both retention policies publish only actual deletions, in the deleting transaction.
+CREATE TRIGGER IF NOT EXISTS advance_pruned_seq AFTER DELETE ON events
+BEGIN
+    INSERT INTO retention_state(key,value) VALUES('pruned_seq',OLD.seq)
+    ON CONFLICT(key) DO UPDATE SET value=MAX(retention_state.value,excluded.value);
+END;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_active_intent
     ON orders(intent_id) WHERE holds_slot = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_budget_event ON budget_ledger(event_id);

@@ -320,3 +320,95 @@ async def test_postpay_basis_and_configuration_identity() -> None:
         machine.clear()
         with pytest.raises(AdapterError):
             await adapter.fetch_offers(query)
+
+
+@pytest.mark.asyncio
+async def test_p2_11_compshare_account_alias_validation_isolation_and_key_rotation() -> None:
+    from gpu_radar.core.scheduler import source_id
+
+    for bad_alias in ("", "   ", "public", "bad alias!", "acct/slash", "a" * 65):
+        with pytest.raises(ValueError):
+            default_compshare_query(account_id=bad_alias)
+        with pytest.raises(ValueError):
+            CompShareConfig(
+                public_key=SecretStr("pub-1"),
+                private_key=SecretStr("priv-1"),
+                account_id=bad_alias,
+            )
+
+    # Raw credentials must never be accepted as the local alias.
+    with pytest.raises(ValueError):
+        CompShareConfig(
+            public_key=SecretStr("pub-secret-1"),
+            private_key=SecretStr("priv-secret-1"),
+            account_id="pub-secret-1",
+        )
+    with pytest.raises(ValueError):
+        CompShareConfig(
+            public_key=SecretStr("pub-secret-1"),
+            private_key=SecretStr("priv-secret-1"),
+            account_id="priv-secret-1",
+        )
+
+    machine: dict[str, object] = {
+        "Name": "4090",
+        "Zone": "z",
+        "MachineSizes": [{"Gpu": 1, "Collection": [{"Cpu": 4, "Memory": [8]}]}],
+    }
+    price: dict[str, str | int] = {
+        "ChargeType": "Dynamic",
+        "Instance": 2,
+        "SystemDisks": 0,
+        "CompShareImage": 0,
+    }
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        form = parse_qs(req.content.decode())
+        action = form["Action"][0]
+        if action == "DescribeAvailableCompShareInstanceTypes":
+            return httpx.Response(200, json={"RetCode": 0, "AvailableInstanceTypes": [machine]})
+        if action == "CheckCompShareResourceCapacity":
+            return httpx.Response(
+                200,
+                json={
+                    "RetCode": 0,
+                    "Specs": [{"Gpu": 1, "Cpu": 4, "Mem": 8, "ResourceEnough": True}],
+                },
+            )
+        return httpx.Response(200, json={"RetCode": 0, "PriceDetails": [price]})
+
+    q_a = default_compshare_query("r", zone="z", account_id="acct-a")
+    q_b = default_compshare_query("r", zone="z", account_id="acct-b")
+    assert source_id(q_a) != source_id(q_b)
+
+    cfg_a_v1 = CompShareConfig(
+        public_key=SecretStr("pub-a1"), private_key=SecretStr("priv-a1"), account_id=" acct-a "
+    )
+    cfg_a_v2 = CompShareConfig(
+        public_key=SecretStr("pub-a2"), private_key=SecretStr("priv-a2"), account_id="acct-a"
+    )
+    cfg_b = CompShareConfig(
+        public_key=SecretStr("pub-b1"), private_key=SecretStr("priv-b1"), account_id="acct-b"
+    )
+    assert cfg_a_v1.account_id == "acct-a"
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        offer_a1 = (
+            await CompShareAdapter(client, cfg_a_v1, image_id="img1").fetch_offers(q_a)
+        ).offers[0]
+        offer_a2 = (
+            await CompShareAdapter(client, cfg_a_v2, image_id="img1").fetch_offers(q_a)
+        ).offers[0]
+        offer_b = (await CompShareAdapter(client, cfg_b, image_id="img1").fetch_offers(q_b)).offers[
+            0
+        ]
+
+    assert offer_a1.account_id == "acct-a"
+    assert offer_a2.account_id == "acct-a"
+    assert offer_b.account_id == "acct-b"
+    # Same alias rotating keys keeps source_id and config_hash continuous;
+    # distinct aliases isolate source_id even on identical GPU specs.
+    assert offer_a1.config_hash == offer_a2.config_hash == offer_b.config_hash
+    assert source_id(
+        default_compshare_query("r", zone="z", account_id=cfg_a_v1.account_id)
+    ) == source_id(default_compshare_query("r", zone="z", account_id=cfg_a_v2.account_id))

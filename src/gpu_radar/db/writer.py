@@ -313,6 +313,11 @@ class Writer:
 
     async def _initialize(self, db: aiosqlite.Connection) -> None:
         db.row_factory = sqlite3.Row
+        # Match Python's Unicode model filter. SQLite NOCASE only folds ASCII.
+        # aiosqlite leaves the callback's return type unspecified.
+        await db.create_function(  # pyright: ignore[reportUnknownMemberType]
+            "radar_casefold", 1, str.casefold, deterministic=True
+        )
         for name, (setting, expected) in PRAGMAS.items():
             await db.execute_fetchall(f"PRAGMA {name} = {setting}")
             rows = list(await db.execute_fetchall(f"PRAGMA {name}"))
@@ -321,6 +326,9 @@ class Writer:
             self.pragmas[name] = rows[0][0]
         script = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         await db.executescript("BEGIN IMMEDIATE;\n" + script + "\nCOMMIT;")
+        columns = await db.execute_fetchall("PRAGMA table_info(notifications)")
+        if not any(row[1] == "accepted_at" for row in columns):
+            await db.execute_fetchall("ALTER TABLE notifications ADD COLUMN accepted_at TEXT")
         # Legacy snapshots have no observation watermark. Infer it from actual
         # samples, never from a projected TTL or a future unpriced interval.
         legacy = await db.execute_fetchall(
@@ -457,8 +465,14 @@ class Writer:
         *,
         since: datetime | None = None,
         config_hash: str | None = None,
+        gpu_model: str | None = None,
+        gpu_count: int | None = None,
     ) -> MarketWindow:
-        """Read matching quotes and all their series in a single non-interleaved queue job."""
+        """Read snapshots and matching series in a single non-interleaved queue job.
+
+        Model and count narrow history only, preserving all legacy duplicates for
+        representative selection before the board filters its listings.
+        """
         encoded = json.dumps(sources)
         statements: list[Statement] = [
             (
@@ -475,6 +489,9 @@ class Writer:
                     """WITH wanted(source,config_hash) AS (
                     SELECT source,json_extract(payload,'$.config_hash') FROM offers
                      WHERE ?2 IS NULL AND source IN (SELECT value FROM json_each(?1))
+                       AND (?4 IS NULL OR
+                            radar_casefold(json_extract(payload,'$.gpu_model_norm'))=?4)
+                       AND (?5 IS NULL OR json_extract(payload,'$.gpu_count')=?5)
                     UNION SELECT value,?2 FROM json_each(?1) WHERE ?2 IS NOT NULL
                 )
                 SELECT w.source,w.config_hash,s.price_unit,p.starts_at,p.ends_at,
@@ -483,7 +500,13 @@ class Writer:
                 LEFT JOIN price_intervals p
                   ON p.source=w.source AND p.config_hash=w.config_hash
                   AND p.ends_at>?3 AND p.starts_at>=COALESCE(s.unit_since,'')""",
-                    (encoded, config_hash, stamp(since)),
+                    (
+                        encoded,
+                        config_hash,
+                        stamp(since),
+                        gpu_model.casefold() if gpu_model else None,
+                        gpu_count,
+                    ),
                 )
             )
         results = await self._submit(tuple(statements), write=False, guarded=False)
@@ -595,9 +618,37 @@ class Writer:
         )
         return {row[0]: row[1] for row in rows}
 
+    async def notification_stats(self) -> dict[str, sqlite3.Row]:
+        rows = await self.read(
+            """SELECT group_name, MAX(accepted_at) FILTER (WHERE status='sent') AS accepted,
+                      SUM(status IN ('pending','waiting','sending')) AS pending,
+                      SUM(status='unknown') AS uncertain,
+                      SUM(status IN ('failed','error')) AS errors,
+                      MAX(status='error') AS bad_record
+               FROM notifications GROUP BY group_name"""
+        )
+        return {row["group_name"]: row for row in rows}
+
     async def pruned_seq(self) -> int:
         rows = await self.read("SELECT value FROM retention_state WHERE key='pruned_seq'")
         return int(rows[0][0]) if rows else 0
+
+    async def event_batch(self, after: int) -> tuple[int, Rows]:
+        """Keep the watermark and its page together even for a slow subscriber."""
+        state, rows = await self._submit(
+            (
+                ("SELECT value FROM retention_state WHERE key='pruned_seq'", ()),
+                (
+                    "SELECT seq,kind,payload FROM events WHERE seq > CASE WHEN ?1>0 "
+                    "THEN MAX(?1,COALESCE((SELECT value FROM retention_state "
+                    "WHERE key='pruned_seq'),0)) ELSE ?1 END ORDER BY seq LIMIT 100",
+                    (after,),
+                ),
+            ),
+            write=False,
+            guarded=False,
+        )
+        return (int(state[0][0]) if state else 0), rows
 
     async def prune_history(
         self, now: datetime, *, retention_days: int = 7, max_events: int = 20_000
@@ -652,15 +703,4 @@ class Writer:
                 (),
             ),
         )
-        deleted_seqs = [int(r[0]) for batch in (res[0], res[1]) for r in batch]
-        if deleted_seqs:
-            highest = max(deleted_seqs)
-            await self.transaction(
-                (
-                    "INSERT INTO retention_state(key,value) VALUES('pruned_seq',?) "
-                    "ON CONFLICT(key) DO UPDATE SET "
-                    "value=MAX(retention_state.value,excluded.value)",
-                    (highest,),
-                )
-            )
-        return len(deleted_seqs)
+        return len(res[0]) + len(res[1])

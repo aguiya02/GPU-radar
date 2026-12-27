@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -305,6 +305,110 @@ def dispatch_compshare(req: httpx.Request) -> httpx.Response:
         },
     }
     return httpx.Response(200, json={"RetCode": 0, **data[action]})
+
+
+@pytest.mark.parametrize("alias", [None, "", "  ", "acct-a", "X_1.a:b-0", "a" * 64])
+def test_compshare_alias_defaults_and_valid_values(tmp_path: Path, alias: str | None) -> None:
+    env = {} if alias is None else {"COMPSHARE_ACCOUNT_ALIAS": alias}
+    settings = Settings.from_env(code_dir=tmp_path / "code", environ=env)
+    expected = alias if alias and alias.strip() else "compshare-default"
+    assert settings.compshare_account_alias == expected
+
+
+@pytest.mark.parametrize(
+    "alias",
+    ["public", "bad/name", " acct-a", "a" * 65, "test-public", "test-private", "test-wechat"],
+)
+def test_compshare_alias_rejects_unsafe_input(tmp_path: Path, alias: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        Settings.from_env(
+            code_dir=tmp_path / "code",
+            environ={
+                "COMPSHARE_ACCOUNT_ALIAS": alias,
+                "COMPSHARE_PUBLIC_KEY": "test-public",
+                "COMPSHARE_PRIVATE_KEY": "test-private",
+                "WECHAT_OPENID": "test-wechat",
+            },
+        )
+    assert "test-" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_compshare_rotation_and_account_isolation(tmp_path: Path) -> None:
+    now = NOW
+
+    def settings(alias: str, generation: int) -> Settings:
+        return Settings(
+            data_dir=tmp_path,
+            compshare_account_alias=alias,
+            credentials={
+                "COMPSHARE_PUBLIC_KEY": SecretStr(f"pub-{generation}"),
+                "COMPSHARE_PRIVATE_KEY": SecretStr(f"private-{generation}"),
+            },
+        )
+
+    def identity(runtime: Runtime, alias: str) -> tuple[str, str]:
+        ((source, scope),) = [
+            (s, k) for s, k in runtime.board.sources.items() if k.product == "compshare_gpu"
+        ]
+        assert scope.account_id == alias
+        return source, scope.key
+
+    with respx.mock(assert_all_mocked=True) as router:
+        router.get(GPUHOME_DATACENTERS_URL).respond(200, json=DATACENTERS)
+        router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 150))
+        router.get(MATPOOL_MARKET_URL).respond(200, text=MARKET)
+        mock_public_posts(router, "A30", "A30")
+        comp = router.post(COMPSHARE_API_URL).mock(side_effect=dispatch_compshare)
+        app = create_live_app(settings("acct-a", 1), clock=lambda: now)
+        async with app.router.lifespan_context(app):
+            runtime: Runtime = app.state.runtime
+            source_a, key_a = identity(runtime, "acct-a")
+            first = await runtime.db.market((source_a,), since=NOW)
+            ((_, config),) = first.history
+            assert first.history[source_a, config][0].start == NOW
+
+        now += timedelta(seconds=10)
+        app = create_live_app(settings("acct-a", 2), clock=lambda: now)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            assert identity(runtime, "acct-a") == (source_a, key_a)
+            rotated = await runtime.db.market((source_a,), since=NOW)
+            (run,) = rotated.history[source_a, config]
+            assert run.start == NOW and run.end > first.history[source_a, config][0].end
+            assert rotated.offers[0][3].fetched_at == now
+            now += timedelta(seconds=10)
+            comp.mock(side_effect=[httpx.Response(401)])
+            await runtime.refresh()
+            assert (await runtime.board.health.get(runtime.board.sources[source_a])).status == "red"
+
+        cutoff = now
+        now += timedelta(seconds=10)
+        comp.mock(side_effect=dispatch_compshare)
+        app = create_live_app(settings("acct-b", 3), clock=lambda: now)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            source_b, key_b = identity(runtime, "acct-b")
+            assert source_b != source_a and key_b != key_a
+            assert (
+                await runtime.board.health.get(runtime.board.sources[source_b])
+            ).status == "green"
+            history = (await runtime.db.market((source_a, source_b), since=NOW)).history
+            (old,) = history[source_a, config]
+            ((new_source, new_config),) = [key for key in history if key[0] == source_b]
+            (new,) = history[new_source, new_config]
+            assert old.start == NOW and old.end == cutoff
+            assert new.start == now and new.price == old.price
+
+        calls = comp.call_count
+        app = create_live_app(settings("acct-a", 2), clock=lambda: now)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            assert identity(runtime, "acct-a") == (source_a, key_a)
+            assert (await runtime.board.health.get(runtime.board.sources[source_a])).status == "red"
+            results = await runtime.refresh()
+            assert any(row.source == source_a and row.status == "paused" for row in results)
+            assert comp.call_count == calls
 
 
 @pytest.mark.asyncio

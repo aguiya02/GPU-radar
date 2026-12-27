@@ -48,6 +48,8 @@
   --svg-axis: #71717a;
   --svg-axis-line: #a1a1aa;
   --svg-gap: #f4f4f5;
+  --svg-trunc-bg: #eef2ff;
+  --svg-trunc-stroke: #a5b4fc;
   --svg-line: #ff4f00;
   --svg-mean: #52525b;
   --svg-p20: #059669;
@@ -99,6 +101,8 @@
   --svg-axis: #8d96a8;
   --svg-axis-line: #444d61;
   --svg-gap: #181c26;
+  --svg-trunc-bg: #171c2b;
+  --svg-trunc-stroke: #475569;
   --svg-line: #ff6a2b;
   --svg-mean: #9aa3b5;
   --svg-p20: #34d399;
@@ -784,6 +788,23 @@ body {
   background: var(--yellow-bg);
   border-color: var(--yellow-border);
   color: var(--yellow);
+}
+
+.notify-pill.err {
+  background: var(--red-bg);
+  border-color: var(--red-border);
+  color: var(--red);
+}
+
+.notify-meta {
+  margin: -6px 0 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.notify-meta.is-degraded {
+  color: var(--red);
 }
 
 .notify-sub-note {
@@ -2215,6 +2236,19 @@ body {
 .swatch-gap {
   background: var(--svg-gap);
   border: 1px dashed var(--svg-axis-line);
+  height: 8px;
+  width: 10px;
+}
+
+.swatch-trunc {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--svg-trunc-bg),
+    var(--svg-trunc-bg) 2px,
+    var(--svg-trunc-stroke) 2px,
+    var(--svg-trunc-stroke) 4px
+  );
+  border: 1px solid var(--svg-trunc-stroke);
   height: 8px;
   width: 10px;
 }

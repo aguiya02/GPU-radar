@@ -21,7 +21,7 @@ from decimal import Decimal
 from typing import Final, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from gpu_radar.adapters.base import AdapterError, OfferPage, OfferQuery, ReadOnlyAdapter
 from gpu_radar.config import Settings
@@ -34,6 +34,7 @@ from gpu_radar.core.models import (
     PriceLevel,
     StockLevel,
 )
+from gpu_radar.core.scheduler import validate_identifier_alias
 
 COMPSHARE_PROVIDER: Final[str] = "compshare"
 COMPSHARE_PRODUCT: Final[str] = "compshare_gpu"
@@ -84,12 +85,14 @@ def default_compshare_query(
     account_id: str = COMPSHARE_DEFAULT_ACCOUNT_ID,
 ) -> OfferQuery:
     """Build canonical authenticated OfferQuery for CompShare."""
-    if not account_id.strip() or account_id.strip() == "public":
+    cleaned = account_id.strip()
+    if cleaned == "public":
         raise ValueError("CompShare requires a non-public account scope identifier")
+    cleaned = validate_identifier_alias(cleaned, field_name="account_id")
     params: tuple[tuple[str, str], ...] = (("zone", zone),) if zone else ()
     return OfferQuery(
         product=COMPSHARE_PRODUCT,
-        credential_scope=account_id.strip(),
+        credential_scope=cleaned,
         region=region,
         endpoint=COMPSHARE_ENDPOINT,
         canonical_params=params,
@@ -104,6 +107,28 @@ class CompShareConfig(BaseModel):
     public_key: SecretStr = Field(repr=False)
     private_key: SecretStr = Field(repr=False)
     account_id: str = COMPSHARE_DEFAULT_ACCOUNT_ID
+
+    @field_validator("account_id", mode="before")
+    @classmethod
+    def _strip_account_id(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _validate_account_id(self) -> Self:
+        if self.account_id == "public":
+            raise ValueError("CompShare requires a non-public account scope identifier")
+        forbidden = frozenset(
+            val
+            for val in (
+                self.public_key.get_secret_value().strip(),
+                self.private_key.get_secret_value().strip(),
+            )
+            if val
+        )
+        validate_identifier_alias(
+            self.account_id, field_name="account_id", forbidden_secrets=forbidden
+        )
+        return self
 
     @classmethod
     def from_settings(

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GPU Radar · 算力比价终端</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261225h">
+  <link rel="stylesheet" href="/static/styles.css?v=20261227a">
 </head>
 <body>
   <div class="app-shell">
@@ -316,7 +316,7 @@
             <h2>愿望单监控</h2>
             <span id="notify-status-hint" class="notify-pill" title="命中后由系统通知通道异步投递；若启用系统勿扰模式，桌面横幅可能被静默折叠。">正在检测通知通道...</span>
           </div>
-          <p id="notify-dnd-note" class="sr-only"></p>
+          <p id="notify-dnd-note" class="notify-meta hidden"></p>
 
           <form id="intent-form" class="intent-form">
             <div class="form-row">
@@ -450,6 +450,7 @@
             <span class="legend-item"><span class="legend-swatch swatch-unavail"></span>确认缺货</span>
             <span class="legend-item"><span class="legend-swatch swatch-unpriced"></span>有货无实价</span>
             <span class="legend-item"><span class="legend-swatch swatch-gap"></span>缺测留白</span>
+            <span class="legend-item"><span class="legend-swatch swatch-trunc"></span>较早未展示</span>
           </div>
           <span id="trend-hover-readout" class="trend-hover num">悬停曲线查看时段详情</span>
         </div>
@@ -480,6 +481,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225h" defer></script>
+  <script src="/static/app.js?v=20261227a" defer></script>
 </body>
 </html>

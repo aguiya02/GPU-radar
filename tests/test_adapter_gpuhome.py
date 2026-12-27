@@ -499,3 +499,111 @@ async def test_rejects_wrong_product_scope_or_page() -> None:
         ):
             with pytest.raises(AdapterError):
                 await adapter.fetch_offers(bad_query)
+
+
+def test_p2_08_gpuhome_vram_uses_conservative_floor_and_sub_1gib_is_none() -> None:
+    gib = 1024 * 1024 * 1024
+
+    def _payload(vram_bytes: int) -> dict[str, object]:
+        return {
+            "code": 0,
+            "data": [
+                {
+                    "gpu_name": "RTX 4090",
+                    "gpu_memory": vram_bytes,
+                    "product_skus": [
+                        {
+                            "gpu_sku_id": 1,
+                            "datacenter_id": 13,
+                            "gpu_num": 1,
+                            "current_price": 145,
+                            "nodes_left": 2,
+                        }
+                    ],
+                }
+            ],
+        }
+
+    # Sub-1 GiB must not inflate to 1 GB (stays None so min_vram_gb >= 1 never false-matches).
+    sub_1_offer = parse_gpuhome_products(
+        _payload(512 * 1024 * 1024), datacenters={13: "上海2区"}, fetched_at=NOW
+    )[0]
+    assert sub_1_offer.vram_gb is None
+
+    just_under_1_offer = parse_gpuhome_products(
+        _payload(gib - 1), datacenters={13: "上海2区"}, fetched_at=NOW
+    )[0]
+    assert just_under_1_offer.vram_gb is None
+
+    # 23.6 GiB must floor conservatively to 23 (never round up to bypass a 24 GB threshold).
+    under_24_offer = parse_gpuhome_products(
+        _payload(int(23.6 * gib)), datacenters={13: "上海2区"}, fetched_at=NOW
+    )[0]
+    assert under_24_offer.vram_gb == 23
+
+    # Exact 24 GiB passes 24 cleanly.
+    exact_24_offer = parse_gpuhome_products(
+        _payload(24 * gib), datacenters={13: "上海2区"}, fetched_at=NOW
+    )[0]
+    assert exact_24_offer.vram_gb == 24
+
+
+@pytest.mark.asyncio
+async def test_p2_09_gpuhome_endpoint_query_and_redirect_bounds() -> None:
+    # 1. Valid same-endpoint redirects (gpuhome.cc -> www.gpuhome.cc) succeed.
+    def valid_redirect_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == GPUHOME_DATACENTERS_URL:
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.gpuhome.cc/api/v1/data_center/tag?d_type=all"},
+            )
+        if url == "https://www.gpuhome.cc/api/v1/data_center/tag?d_type=all":
+            return httpx.Response(200, json=SAMPLE_DATACENTERS)
+        if url == GPUHOME_PRODUCTS_URL:
+            return httpx.Response(
+                302, headers={"Location": "https://www.gpuhome.cc/api/v1/products/list"}
+            )
+        return httpx.Response(200, json=SAMPLE_PRODUCTS)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(valid_redirect_handler)) as client:
+        adapter = GpuhomeAdapter(client, clock=lambda: NOW)
+        page = await adapter.fetch_offers(default_gpuhome_query())
+        assert len(page.offers) == 3
+
+    # 2. Extra/arbitrary query params or cross-endpoint redirects on products endpoint are rejected.
+    bad_product_targets = (
+        "https://gpuhome.cc/api/v1/products/list?",
+        "https://gpuhome.cc/api/v1/products/list?region=1",
+        "https://gpuhome.cc/api/v1/data_center/tag?d_type=all",
+    )
+    for target in bad_product_targets:
+
+        def bad_prod_handler(request: httpx.Request, redirect_to: str = target) -> httpx.Response:
+            if str(request.url) == GPUHOME_DATACENTERS_URL:
+                return httpx.Response(200, json=SAMPLE_DATACENTERS)
+            return httpx.Response(302, headers={"Location": redirect_to})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(bad_prod_handler)) as client:
+            adapter = GpuhomeAdapter(client, clock=lambda: NOW)
+            with pytest.raises(AdapterError) as exc:
+                await adapter.fetch_offers(default_gpuhome_query())
+            assert exc.value.status_code == 200
+
+    # 3. Extra/wrong query params or cross-endpoint redirects on datacenter endpoint are rejected.
+    bad_dc_targets = (
+        "https://gpuhome.cc/api/v1/data_center/tag",
+        "https://gpuhome.cc/api/v1/data_center/tag?d_type=other",
+        "https://gpuhome.cc/api/v1/data_center/tag?d_type=all&extra=1",
+        "https://gpuhome.cc/api/v1/products/list",
+    )
+    for target in bad_dc_targets:
+
+        def bad_dc_handler(_request: httpx.Request, redirect_to: str = target) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": redirect_to})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(bad_dc_handler)) as client:
+            adapter = GpuhomeAdapter(client, clock=lambda: NOW)
+            with pytest.raises(AdapterError) as exc:
+                await adapter.fetch_offers(default_gpuhome_query())
+            assert exc.value.status_code == 200

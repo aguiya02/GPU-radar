@@ -58,9 +58,13 @@ _CENTS_DIVISOR: Final[Decimal] = Decimal(100)
 _ALLOWED_HOSTS: Final[frozenset[str]] = frozenset(
     {"gpuhome.cc", "www.gpuhome.cc", "gpuhome.cc:443", "www.gpuhome.cc:443"}
 )
-_ALLOWED_PATHS: Final[frozenset[str]] = frozenset(
-    {"/api/v1/products/list", "/api/v1/data_center/tag"}
-)
+_PRODUCTS_PATH: Final[str] = "/api/v1/products/list"
+_DATACENTERS_PATH: Final[str] = "/api/v1/data_center/tag"
+_ALLOWED_PATHS: Final[frozenset[str]] = frozenset({_PRODUCTS_PATH, _DATACENTERS_PATH})
+_ENDPOINT_QUERIES: Final[dict[str, str]] = {
+    _PRODUCTS_PATH: "",
+    _DATACENTERS_PATH: "d_type=all",
+}
 _INCLUDED_EXTRAS: Final[ExtraCosts] = ExtraCosts(
     included_items=frozenset({"disk_cost", "network_cost", "image_cost", "one_off_cost"})
 )
@@ -84,19 +88,27 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _allowed_url(url: str) -> bool:
+def _allowed_url(url: str, *, expected_path: str | None = None) -> bool:
     try:
         parts = urlsplit(url)
     except ValueError:
         return False
-    return (
+    if not (
         url.isascii()
         and all(32 < ord(c) < 127 for c in url)
         and parts.scheme == "https"
         and parts.netloc.lower() in _ALLOWED_HOSTS
-        and parts.path in _ALLOWED_PATHS
         and "#" not in url
-    )
+    ):
+        return False
+    if expected_path is not None and parts.path != expected_path:
+        return False
+    expected_query = _ENDPOINT_QUERIES.get(parts.path)
+    if expected_query is None:
+        return False
+    if expected_query == "":
+        return "?" not in url and parts.query == ""
+    return parts.query == expected_query
 
 
 def _parse_retry_after(header_value: str | None, now: datetime) -> int | None:
@@ -187,10 +199,11 @@ def normalize_gpuhome_gpu(raw_name: str) -> str:
 
 
 def _bytes_to_gb(raw_bytes: int | None) -> int | None:
+    """Convert raw byte capacity to conservative whole GiB (floor); < 1 GiB returns None."""
     if raw_bytes is None or raw_bytes <= 0:
         return None
-    gb = round(raw_bytes / _GIB)
-    return gb if gb > 0 else 1
+    gib = raw_bytes // _GIB
+    return gib if gib > 0 else None
 
 
 def _build_digest(
@@ -474,10 +487,10 @@ class GpuhomeAdapter(ReadOnlyAdapter):
         self._clock = clock
         self._dc_cache: tuple[dict[int, str], datetime] | None = None
 
-    async def _get_json(self, initial_url: str) -> dict[str, object]:
+    async def _get_json(self, initial_url: str, *, expected_path: str) -> dict[str, object]:
         url = initial_url
         for hop in range(4):
-            if not _allowed_url(url):
+            if not _allowed_url(url, expected_path=expected_path):
                 raise AdapterError(status_code=200)
             try:
                 request = self._client.build_request(
@@ -541,7 +554,7 @@ class GpuhomeAdapter(ReadOnlyAdapter):
         now = self._clock()
         if self._dc_cache is not None and now < self._dc_cache[1]:
             return self._dc_cache[0]
-        payload = await self._get_json(self._datacenters_url)
+        payload = await self._get_json(self._datacenters_url, expected_path=_DATACENTERS_PATH)
         mapping = parse_gpuhome_datacenters(payload)
         self._dc_cache = (mapping, self._clock() + timedelta(seconds=self._dc_cache_ttl_seconds))
         return mapping
@@ -556,7 +569,7 @@ class GpuhomeAdapter(ReadOnlyAdapter):
             raise AdapterError(status_code=None)
 
         datacenters = await self._resolve_datacenters()
-        payload = await self._get_json(self._products_url)
+        payload = await self._get_json(self._products_url, expected_path=_PRODUCTS_PATH)
         offers = parse_gpuhome_products(
             payload,
             datacenters=datacenters,
