@@ -2273,6 +2273,157 @@ body {
   color: var(--yellow);
 }
 
+/* -------- T2 Browser Relay Drawer -------- */
+
+.relay-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--green-bg);
+  color: var(--green);
+  border: 1px solid var(--green-border);
+}
+
+.relay-nav-badge.is-alert {
+  background: var(--red-bg);
+  color: var(--red);
+  border-color: var(--red-border);
+}
+
+.relay-drawer-card {
+  max-width: 760px;
+}
+
+.relay-body {
+  padding: 16px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+}
+
+.relay-warn {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--yellow-bg);
+  border: 1px solid var(--yellow-border);
+  color: var(--yellow);
+  font-size: 13px;
+}
+
+.relay-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.relay-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.relay-section-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.relay-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.relay-token-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.relay-token-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+}
+
+.relay-token-code {
+  font-size: 13px;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.relay-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.relay-provider-card {
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.relay-provider-card.is-circuit-open {
+  border-color: var(--red-border);
+  background: var(--red-bg);
+}
+
+.relay-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.relay-card-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.relay-card-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.relay-circuit-callout {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--red-border);
+  color: var(--red);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.relay-card-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
 .trend-table-section {
   display: flex;
   flex-direction: column;

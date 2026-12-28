@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "GPU Radar 一键接力 (本地只读)",
+  "version": "0.2.0",
+  "description": "将你已在 Chrome 登录的 T2 算力平台只读会话一次性同步至本机 127.0.0.1:8765 GPU Radar，绝不自动绕过验证码或发起下单。",
+  "permissions": [
+    "cookies",
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://autodl.com/*",
+    "https://www.autodl.com/*",
+    "https://gpushare.com/*",
+    "https://www.gpushare.com/*",
+    "https://suanjiayun.com/*",
+    "https://www.suanjiayun.com/*",
+    "https://gpugeek.com/*",
+    "https://www.gpugeek.com/*",
+    "https://virtaicloud.com/*",
+    "https://www.virtaicloud.com/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "GPU Radar 一键接力"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  }
+}

@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261227a" in html
+    assert "?v=20261227b" in html
 
     node = shutil.which("node")
     if not node:
@@ -1360,3 +1360,307 @@ function collectText(root, out = []) {
     )
     assert proc.returncode == 0, f"Node P2 harness failed: {proc.stderr}"
     assert proc.stdout.strip() == "P2_DOM_OK"
+
+
+def test_t2_relay_drawer_and_pairing_contract() -> None:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    for elem_id in (
+        "relay-open-btn",
+        "relay-nav-badge",
+        "relay-modal",
+        "relay-close-btn",
+        "relay-keyring-warn",
+        "relay-token-fetch-btn",
+        "relay-token-copy-btn",
+        "relay-token-rotate-btn",
+        "relay-token-value",
+        "relay-provider-list",
+    ):
+        assert f'id="{elem_id}"' in html
+    assert ".relay-provider-card.is-circuit-open" in css
+    assert "/api/v1/auth/status" in js and "/api/v1/auth/pairing-token" in js
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...xs) { xs.forEach((x) => this.set.add(x)); }
+  remove(...xs) { xs.forEach((x) => this.set.delete(x)); }
+  toggle(x, force) {
+    if (force === undefined) {
+      if (this.set.has(x)) this.set.delete(x); else this.set.add(x);
+    } else if (force) this.set.add(x); else this.set.delete(x);
+  }
+  contains(x) { return this.set.has(x); }
+}
+
+class FakeElement {
+  constructor(tag, id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.namespaceURI = tag === "svg"
+      ? "http://www.w3.org/2000/svg"
+      : "http://www.w3.org/1999/xhtml";
+    this.children = [];
+    this.attrs = {};
+    this.dataset = {};
+    this.classList = new FakeClassList();
+    this.listeners = {};
+    this.textContent = "";
+    this.value = "";
+    this.className = "";
+    this.disabled = false;
+    this.isConnected = true;
+    this.style = {};
+  }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  closest() { return null; }
+  appendChild(c) { this.children.push(c); return c; }
+  prepend(...cs) { this.children.unshift(...cs); }
+  remove() {}
+  replaceChildren(...cs) { this.children = [...cs]; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, payload = {}) {
+    const e = { target: this, preventDefault() {}, stopPropagation() {}, ...payload };
+    (this.listeners[ev] || []).forEach((fn) => fn(e));
+  }
+}
+
+const ids = [
+  "mode-badge", "sse-badge", "sse-text", "last-updated", "refresh-btn", "refresh-btn-label",
+  "relay-open-btn", "relay-nav-badge", "relay-modal", "relay-close-btn", "relay-keyring-warn",
+  "relay-token-fetch-btn", "relay-token-copy-btn", "relay-token-rotate-btn",
+  "relay-token-value", "relay-refresh-btn", "relay-provider-list",
+  "toast-bar", "health-grid", "market-ticker", "runtime-input", "runtime-slider",
+  "runtime-slider-readout", "gpu-filter", "gpu-model-list", "gpu-quick-chips",
+  "active-filters", "count-filter", "max-cost-filter", "section-filter",
+  "apply-filter-btn", "reset-filter-btn", "kpi-live", "kpi-good-deals", "kpi-lowest",
+  "kpi-unranked", "kpi-reference", "kpi-intents", "live-count-badge", "live-subtitle",
+  "live-tbody", "unranked-section", "unranked-count-badge", "unranked-tbody",
+  "ref-section", "ref-count-badge", "ref-toggle-btn", "ref-body-wrap", "ref-tbody",
+  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu", "intent-count",
+  "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
+  "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
+  "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
+  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-results",
+  "trend-modal", "trend-title", "trend-subtitle", "trend-windows", "trend-close-btn",
+  "trend-summary", "trend-reasons", "trend-hover-readout", "trend-svg", "trend-note",
+  "trend-window-range", "trend-tbody"
+];
+const elements = Object.fromEntries(
+  ids.map((id) => [id, new FakeElement(id === "trend-svg" ? "svg" : "div", id)])
+);
+elements["runtime-input"].value = "120";
+elements["section-filter"].value = "all";
+elements["relay-modal"].classList.add("hidden");
+elements["relay-keyring-warn"].classList.add("hidden");
+elements["trend-modal"].classList.add("hidden");
+
+const storage = new Map();
+const localStorage = {
+  getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+  setItem: (k, v) => storage.set(k, String(v)),
+};
+let copiedText = "";
+const navigator = { clipboard: { writeText: async (t) => { copiedText = t; } } };
+
+const docListeners = {};
+const document = {
+  hidden: false,
+  documentElement: new FakeElement("html"),
+  getElementById: (id) => elements[id] || null,
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+};
+
+class FakeEventSource {
+  constructor() {}
+  addEventListener() {}
+  close() {}
+}
+
+let revokedUrl = null;
+let relayStatus = {
+  enabled: true,
+  keyring_available: true,
+  providers: [
+    {
+      provider: "autodl", display_name: "AutoDL", account_alias: "relay-default",
+      console_url: "https://www.autodl.com/market/list",
+      allowed_hosts: ["autodl.com", "www.autodl.com"],
+      adapter_mounted: true, configured: true, status: "circuit_open", health_status: "red",
+      synced_at: "2026-12-27T04:00:00Z", cookie_count: 2, header_names: ["authorization"],
+      min_interval_seconds: 60, last_error_reason: "captcha",
+      last_error_at: "2026-12-27T04:05:00Z",
+    },
+    {
+      provider: "gpushare", display_name: "恒源云", account_alias: "relay-default",
+      console_url: "https://gpushare.com/",
+      allowed_hosts: ["gpushare.com", "www.gpushare.com"],
+      adapter_mounted: false, configured: false, status: "unconfigured", health_status: "gray",
+      synced_at: null, cookie_count: 0, header_names: [],
+      min_interval_seconds: 60, last_error_reason: null, last_error_at: null,
+    },
+  ],
+};
+
+async function fetch(url, opts = {}) {
+  if (url === "/api/v1/auth/status") {
+    return { ok: true, status: 200, json: async () => relayStatus };
+  }
+  if (url === "/api/v1/auth/pairing-token") {
+    const body = JSON.parse(opts.body || "{}");
+    const tok = body.rotate ? "tok-rotated-2" : "tok-initial-1";
+    return { ok: true, status: 200, json: async () => ({ token: tok, rotated: !!body.rotate }) };
+  }
+  if (url.startsWith("/api/v1/auth/sync/") && opts.method === "DELETE") {
+    revokedUrl = url;
+    relayStatus.providers[0] = {
+      ...relayStatus.providers[0],
+      configured: false, status: "unconfigured", health_status: "gray",
+      last_error_reason: null, cookie_count: 0, header_names: [],
+    };
+    return { ok: true, status: 200, json: async () => ({ revoked: true }) };
+  }
+  if (url === "/api/v1/health") {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        mode: "watch", mock: false, providers: [],
+        notifications: {
+          desktop: { enabled: true, reason: "ok" },
+          wechat: { enabled: true, reason: "ok" },
+        },
+      }),
+    };
+  }
+  if (url.startsWith("/api/v1/offers")) {
+    return {
+      ok: true, status: 200,
+      json: async () => ({ runtime_minutes: 120, live: [], unranked: [], reference: [] }),
+    };
+  }
+  if (url.startsWith("/api/v1/intents")) {
+    return { ok: true, status: 200, json: async () => [] };
+  }
+  throw new Error("Unexpected URL: " + url);
+}
+
+const sandbox = {
+  document, localStorage, navigator,
+  window: { setTimeout, clearTimeout },
+  setTimeout, clearTimeout,
+  EventSource: FakeEventSource,
+  fetch, URL, URLSearchParams, Date, Math, Number, String, Array, Object,
+  Set, Map, JSON, Error, Promise, encodeURIComponent,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+
+function findNodes(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of root.children || []) findNodes(c, pred, out);
+  return out;
+}
+
+function collectText(root, out = []) {
+  if (!root) return out;
+  if (root.textContent) out.push(root.textContent);
+  for (const c of root.children || []) collectText(c, out);
+  return out;
+}
+
+(async () => {
+  await docListeners["DOMContentLoaded"][0]();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1. Circuit-open badge shows alert on topbar
+  if (elements["relay-nav-badge"].textContent !== "!1") {
+    throw new Error("Expected !1 badge, got: " + elements["relay-nav-badge"].textContent);
+  }
+  if (!elements["relay-nav-badge"].className.includes("is-alert")) {
+    throw new Error("Expected is-alert class on nav badge");
+  }
+
+  // 2. Open drawer -> shows circuit-open guidance & masks token initially
+  elements["relay-open-btn"].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (elements["relay-modal"].classList.contains("hidden")) {
+    throw new Error("Relay drawer did not open");
+  }
+  if (elements["relay-token-value"].textContent.includes("tok-")) {
+    throw new Error("Token must stay masked until explicitly fetched");
+  }
+  const drawerText = collectText(elements["relay-provider-list"]).join("|");
+  if (!drawerText.includes("AutoDL") || !drawerText.includes("触发人机验证")) {
+    throw new Error("Missing circuit-open callout: " + drawerText);
+  }
+
+  // 3. Fetch, copy, and rotate pairing token (never stored in localStorage)
+  elements["relay-token-fetch-btn"].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (elements["relay-token-value"].textContent !== "tok-initial-1") {
+    throw new Error("Pairing token not displayed");
+  }
+  elements["relay-token-copy-btn"].dispatch("click");
+  await new Promise((r) => setTimeout(r, 10));
+  if (copiedText !== "tok-initial-1") throw new Error("Copy failed: " + copiedText);
+  elements["relay-token-rotate-btn"].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (elements["relay-token-value"].textContent !== "tok-rotated-2") {
+    throw new Error("Rotated token not displayed");
+  }
+  for (const v of storage.values()) {
+    if (String(v).includes("tok-")) throw new Error("Pairing token must never enter localStorage");
+  }
+
+  // 4. Revoke autodl credentials -> DELETE called & nav badge cleared
+  const revokeBtns = findNodes(
+    elements["relay-provider-list"],
+    (n) => n.tagName === "BUTTON" && n.textContent === "撤销凭据"
+  );
+  if (revokeBtns.length !== 1) throw new Error("Expected 1 revoke button");
+  revokeBtns[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (revokedUrl !== "/api/v1/auth/sync/autodl?account_alias=relay-default") {
+    throw new Error("Unexpected revoke URL: " + revokedUrl);
+  }
+  if (!elements["relay-nav-badge"].className.includes("hidden")) {
+    throw new Error("Badge should hide after all providers revoked");
+  }
+
+  // 5. Closing drawer wipes token from DOM
+  docListeners["keydown"][0]({ key: "Escape", preventDefault() {} });
+  if (!elements["relay-modal"].classList.contains("hidden")) {
+    throw new Error("Escape did not close relay drawer");
+  }
+  if (elements["relay-token-value"].textContent.includes("tok-")) {
+    throw new Error("Token leaked in DOM after closing drawer");
+  }
+
+  process.stdout.write("T2_RELAY_DOM_OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(  # noqa: S603
+        [node, "-e", harness, str(STATIC_DIR / "app.js")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node T2 relay harness failed: {proc.stderr}"
+    assert proc.stdout.strip() == "T2_RELAY_DOM_OK"

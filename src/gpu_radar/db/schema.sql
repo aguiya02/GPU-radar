@@ -6,6 +6,14 @@ CREATE TABLE IF NOT EXISTS accounts (
     provider TEXT REFERENCES providers, account_id TEXT NOT NULL,
     PRIMARY KEY(provider, account_id)
 );
+CREATE TABLE IF NOT EXISTS relay_sessions (
+    provider TEXT NOT NULL, account_alias TEXT NOT NULL, source_origin TEXT NOT NULL,
+    cookie_count INTEGER NOT NULL CHECK(cookie_count BETWEEN 0 AND 32),
+    header_names TEXT NOT NULL CHECK(json_type(header_names)='array'),
+    status TEXT NOT NULL CHECK(status IN ('unconfigured','synced_standby','active','circuit_open')),
+    synced_at TEXT, last_error_reason TEXT, last_error_at TEXT,
+    PRIMARY KEY(provider,account_alias)
+);
 CREATE TABLE IF NOT EXISTS capabilities (
     product TEXT NOT NULL, account_id TEXT NOT NULL, region TEXT NOT NULL,
     action TEXT NOT NULL, billing_type TEXT NOT NULL,

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,14 @@ from gpu_radar.core.history import (
 )
 from gpu_radar.core.models import Amount, Availability, Contract, Duration, GPUOffer, Intent, Label
 from gpu_radar.core.pricing import CostEstimate, calculate_task_cost
+from gpu_radar.core.relay import (
+    DEFAULT_ALIAS,
+    RELAY_PROVIDERS,
+    RelayService,
+    RelaySyncRequest,
+    SecretStoreUnavailable,
+    validate_relay_alias,
+)
 from gpu_radar.core.scheduler import Refresh
 from gpu_radar.db.writer import Writer, micro, stamp, yuan
 
@@ -51,6 +60,10 @@ class LocalRequests:
             return False
         for key in ("origin", "referer"):
             for url in headers.getlist(key):
+                if not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+                    return False
+                if key == "origin" and url.lower() != f"{scheme}://{host}":
+                    return False
                 try:
                     parts = urlsplit(url)
                 except ValueError:
@@ -63,6 +76,18 @@ class LocalRequests:
                     return False
         return True
 
+    @staticmethod
+    def extension(headers: Headers) -> bool:
+        origin = headers.get("origin", "")
+        if not re.fullmatch(r"chrome-extension://[a-p]{32}", origin):
+            return False
+        if headers.get("sec-fetch-site") not in (None, "none", "cross-site", "same-origin"):
+            return False
+        ref = headers.get("referer")
+        return ref is None or (
+            ref.isascii() and ref.isprintable() and (ref == origin or ref.startswith(origin + "/"))
+        )
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -74,10 +99,22 @@ class LocalRequests:
         }:
             await Response(status_code=400)(scope, receive, send)
             return
+        if scope["path"].startswith("/api/v1/auth/") and (
+            not scope.get("client") or scope["client"][0] not in ("127.0.0.1", "::1")
+        ):
+            await Response(status_code=403)(scope, receive, send)
+            return
         if scope["method"] not in {"POST", "PATCH", "DELETE", "PUT"}:
             await self.app(scope, receive, send)
             return
-        if not self.same_origin(headers, scope["scheme"], host):
+        extension_sync = (
+            scope["method"] == "POST"
+            and scope["path"] == "/api/v1/auth/sync"
+            and self.extension(headers)
+        )
+        if any(len(headers.getlist(k)) > 1 for k in ("origin", "referer", "sec-fetch-site")) or (
+            not extension_sync and not self.same_origin(headers, scope["scheme"], host)
+        ):
             await Response(status_code=403)(scope, receive, send)
             return
         data = bytearray()
@@ -102,6 +139,10 @@ class LocalRequests:
             return {"type": "http.request", "body": bytes(data)}
 
         await self.app(scope, bounded, send)
+
+
+class PairingRequest(Contract):
+    rotate: StrictBool = False
 
 
 class ProbeRequest(Contract):
@@ -607,8 +648,58 @@ def install_routes(app: FastAPI) -> None:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @app.post("/api/v1/auth/sync", status_code=501)
+    @app.exception_handler(SecretStoreUnavailable)
+    async def unavailable(_request: Request, _error: SecretStoreUnavailable) -> JSONResponse:
+        return JSONResponse({"detail": "Secret store unavailable"}, status_code=503)
+
+    @app.get("/api/v1/auth/status")
+    async def relay_status(request: Request) -> Json:
+        service: RelayService = request.app.state.relay
+        return await service.status()
+
+    @app.post("/api/v1/auth/pairing-token")
+    async def pairing(
+        request: Request, response: Response, item: PairingRequest | None = None
+    ) -> Json:
+        service: RelayService = request.app.state.relay
+        manager = service.manager
+        item = item or PairingRequest()
+        token = await asyncio.to_thread(
+            manager.rotate_pairing_token if item.rotate else manager.get_or_create_pairing_token
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return {"token": token, "rotated": item.rotate}
+
+    @app.post("/api/v1/auth/sync")
     async def sync(request: Request) -> Json:
-        if request.client is None or request.client.host not in ("127.0.0.1", "::1"):
-            raise HTTPException(403, "Loopback only")
-        return {"enabled": False, "status": "not_configured"}
+        service: RelayService = request.app.state.relay
+        tokens = request.headers.getlist("x-radar-relay-token")
+        if len(tokens) != 1 or not await asyncio.to_thread(
+            service.manager.verify_pairing_token, tokens[0]
+        ):
+            raise HTTPException(401, "Invalid relay pairing token")
+        # Authenticate before parsing. Never put the request or validation detail on the wire.
+        try:
+            data = RelaySyncRequest.model_validate_json(await request.body())
+        except ValidationError:
+            raise HTTPException(422, "Invalid relay credentials") from None
+        if data.account_alias in service.forbidden_secrets or data.account_alias == tokens[0]:
+            raise HTTPException(422, "Invalid account alias")
+        result = await service.sync(data)
+        if result["adapter_mounted"]:
+            await request.app.state.runtime.check_relay_intents()
+        return result
+
+    @app.delete("/api/v1/auth/sync/{provider}")
+    async def revoke(request: Request, provider: str, account_alias: str = DEFAULT_ALIAS) -> Json:
+        if provider not in RELAY_PROVIDERS:
+            raise HTTPException(404, "Unknown relay provider")
+        service: RelayService = request.app.state.relay
+        try:
+            validate_relay_alias(account_alias)
+        except ValueError:
+            raise HTTPException(422, "Invalid account alias") from None
+        if account_alias in service.forbidden_secrets:
+            raise HTTPException(422, "Invalid account alias")
+        await service.revoke(provider, account_alias)
+        return {"revoked": True, "provider": provider, "account_alias": account_alias}

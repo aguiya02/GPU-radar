@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPU Radar 一键接力</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="relay-popup">
+    <header class="relay-head">
+      <div>
+        <h1 class="relay-title">GPU Radar 一键接力</h1>
+        <p class="relay-sub">仅本机回环只读同步 · 零下单 · 零验证码绕过</p>
+      </div>
+      <span id="radar-conn-pill" class="pill pill-muted">检测本机...</span>
+    </header>
+
+    <section class="card" aria-label="当前标签页">
+      <div class="card-head">
+        <span class="card-label">当前标签页</span>
+        <span id="tab-provider-badge" class="pill pill-muted">识别中</span>
+      </div>
+      <p id="tab-origin-text" class="meta-line num">-</p>
+      <button id="sync-btn" type="button" class="btn btn-primary btn-full" disabled>
+        同步到 GPU Radar
+      </button>
+      <p id="sync-feedback" class="feedback hidden"></p>
+    </section>
+
+    <section class="card" aria-label="本地配对配置">
+      <div class="card-head">
+        <span class="card-label">本机配对口令</span>
+        <button id="toggle-token-btn" type="button" class="btn-link">显示</button>
+      </div>
+      <div class="field-row">
+        <input id="pairing-token-input" type="password" class="input num" placeholder="从 127.0.0.1:8765 看板 T2 接力复制" autocomplete="off">
+        <button id="save-token-btn" type="button" class="btn btn-secondary">保存</button>
+      </div>
+      <details class="adv-box">
+        <summary class="adv-summary">高级：本地账号别名（可选）</summary>
+        <input id="account-alias-input" type="text" class="input num" value="relay-default" maxlength="64" placeholder="relay-default">
+      </details>
+    </section>
+
+    <section class="card" aria-label="已登记 T2 平台状态">
+      <div class="card-head">
+        <span class="card-label">T2 平台接力状态</span>
+        <button id="refresh-status-btn" type="button" class="btn-link">刷新</button>
+      </div>
+      <ul id="provider-status-list" class="status-list">
+        <li class="status-empty">正在读取本机状态...</li>
+      </ul>
+    </section>
+  </div>
+  <script src="popup.js" defer></script>
+</body>
+</html>

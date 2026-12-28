@@ -9,6 +9,9 @@
     aliyun: "阿里云 ECS",
     tencent: "腾讯云 CVM",
     autodl: "AutoDL",
+    gpushare: "恒源云",
+    suanjiayun: "算家云",
+    virtaicloud: "趋动云",
     gpuhome: "智川云",
     gpuhome_gpu: "智川云",
     aigalaxy: "智星云",
@@ -93,6 +96,20 @@
     configuration: "套",
   };
 
+  const RELAY_STATUS_META = {
+    active: { label: "已接力 · 监控中", cls: "pill-ok" },
+    synced_standby: { label: "已接力 · 待挂载", cls: "pill-warn" },
+    circuit_open: { label: "熔断暂停", cls: "pill-bad" },
+    unconfigured: { label: "未接力（参考区）", cls: "pill-muted" },
+  };
+
+  const RELAY_ERROR_LABELS = {
+    auth: "登录态失效 (401/403)",
+    rate_limit: "触发平台限流 (429)",
+    captcha: "触发人机验证",
+    schema: "上游结构异常",
+  };
+
   const state = {
     theme: "light",
     runtimeMinutes: 120,
@@ -132,7 +149,12 @@
       renderedData: null,
       renderedAt: "",
     },
-    generation: { offers: 0, health: 0, intents: 0, history: 0 },
+    relay: {
+      open: false,
+      data: null,
+      token: "",
+    },
+    generation: { offers: 0, health: 0, intents: 0, history: 0, relay: 0 },
   };
 
   const el = (id) => document.getElementById(id);
@@ -3263,10 +3285,199 @@
     el("trend-modal").classList.add("hidden");
   }
 
+  /* -------- T2 Browser Relay Drawer -------- */
+
+  function updateRelayNavBadge(data) {
+    const badge = el("relay-nav-badge");
+    if (!badge) return;
+    const providers = data && Array.isArray(data.providers) ? data.providers : [];
+    const circuitOpenCount = providers.filter((p) => p.status === "circuit_open").length;
+    const configuredCount = providers.filter((p) => p.configured).length;
+    if (circuitOpenCount > 0) {
+      badge.textContent = `!${circuitOpenCount}`;
+      badge.className = "relay-nav-badge is-alert num";
+      return;
+    }
+    if (configuredCount > 0) {
+      badge.textContent = String(configuredCount);
+      badge.className = "relay-nav-badge num";
+      return;
+    }
+    badge.textContent = "0";
+    badge.className = "relay-nav-badge hidden num";
+  }
+
+  function renderRelayDrawer(data) {
+    const list = el("relay-provider-list");
+    const warn = el("relay-keyring-warn");
+    if (!list) return;
+    if (warn) {
+      const keyringOff = Boolean(data && data.keyring_available === false);
+      warn.classList.toggle("hidden", !keyringOff);
+    }
+    list.replaceChildren();
+    const providers = data && Array.isArray(data.providers) ? data.providers : [];
+    if (!providers.length) {
+      list.appendChild(node("div", "empty-inline", "暂无已登记的 T2 平台"));
+      return;
+    }
+    providers.forEach((item) => {
+      const isOpen = item.status === "circuit_open";
+      const card = node("div", `relay-provider-card${isOpen ? " is-circuit-open" : ""}`);
+      const head = node("div", "relay-card-head");
+      head.appendChild(node("span", "relay-card-title", item.display_name || providerLabel(item.provider)));
+      const meta = RELAY_STATUS_META[item.status] || RELAY_STATUS_META.unconfigured;
+      head.appendChild(node("span", `pill ${meta.cls}`, meta.label));
+      card.appendChild(head);
+
+      const metaRow = node("div", "relay-card-meta num");
+      metaRow.appendChild(node("span", "", `最小间隔 ≥ ${item.min_interval_seconds || 60}s`));
+      if (item.configured) {
+        metaRow.appendChild(node("span", "", `Cookie ${item.cookie_count || 0}`));
+        const hNames = Array.isArray(item.header_names) ? item.header_names : [];
+        if (hNames.length) metaRow.appendChild(node("span", "", `头 ${hNames.join(",")}`));
+        if (item.synced_at) {
+          metaRow.appendChild(node("span", "", `同步 ${formatDateTime(item.synced_at, true)}`));
+        }
+      } else {
+        metaRow.appendChild(node("span", "", "未配置会话"));
+      }
+      card.appendChild(metaRow);
+
+      if (isOpen) {
+        const reasonText =
+          RELAY_ERROR_LABELS[item.last_error_reason] || item.last_error_reason || "会话失效或风控";
+        card.appendChild(
+          node(
+            "p",
+            "relay-circuit-callout",
+            `熔断原因：${reasonText}。请在 Chrome 重新登录该平台并点击扩展「同步到 GPU Radar」一键恢复。`
+          )
+        );
+      }
+
+      const actions = node("div", "relay-card-actions");
+      const safeConsole = safeHttpsUrl(item.console_url);
+      if (safeConsole) {
+        const link = node("a", "link-btn", "打开控制台");
+        link.href = safeConsole;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        actions.appendChild(link);
+      } else {
+        actions.appendChild(node("span", "", ""));
+      }
+
+      if (item.configured) {
+        const revokeBtn = node("button", "btn btn-ghost btn-xs", "撤销凭据");
+        revokeBtn.type = "button";
+        revokeBtn.addEventListener("click", () => {
+          revokeRelayProvider(item.provider, item.account_alias || "relay-default", revokeBtn);
+        });
+        actions.appendChild(revokeBtn);
+      }
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  async function loadRelayStatus() {
+    const generation = ++state.generation.relay;
+    try {
+      const data = await apiJson("/api/v1/auth/status");
+      if (generation !== state.generation.relay) return;
+      state.relay.data = data;
+      updateRelayNavBadge(data);
+      if (state.relay.open) renderRelayDrawer(data);
+    } catch {
+      // Keep dashboard functional if relay endpoint is temporarily unavailable
+    }
+  }
+
+  async function fetchRelayToken(rotate = false) {
+    const fetchBtn = el("relay-token-fetch-btn");
+    const rotateBtn = el("relay-token-rotate-btn");
+    const copyBtn = el("relay-token-copy-btn");
+    const codeEl = el("relay-token-value");
+    if (fetchBtn) fetchBtn.disabled = true;
+    if (rotateBtn) rotateBtn.disabled = true;
+    try {
+      const res = await apiJson("/api/v1/auth/pairing-token", {
+        method: "POST",
+        body: JSON.stringify({ rotate: Boolean(rotate) }),
+      });
+      state.relay.token = res && typeof res.token === "string" ? res.token : "";
+      if (codeEl) {
+        codeEl.textContent = state.relay.token || "••••••••••••••••••••••••••••••••";
+      }
+      if (copyBtn) copyBtn.disabled = !state.relay.token;
+      showToast(rotate ? "配对口令已轮换，请在 Chrome 扩展中更新保存" : "已获取本机配对口令");
+    } catch (err) {
+      showToast(`获取配对口令失败：${err.message}`, "err");
+    } finally {
+      if (fetchBtn) fetchBtn.disabled = false;
+      if (rotateBtn) rotateBtn.disabled = false;
+    }
+  }
+
+  async function copyRelayToken() {
+    if (!state.relay.token) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(state.relay.token);
+        showToast("配对口令已复制到剪贴板");
+      } else {
+        showToast("当前环境不支持一键复制，请手动选中上方口令复制");
+      }
+    } catch {
+      showToast("复制失败，请手动选中上方口令复制", "err");
+    }
+  }
+
+  async function revokeRelayProvider(provider, accountAlias, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const qs = new URLSearchParams({ account_alias: accountAlias });
+      await apiJson(`/api/v1/auth/sync/${encodeURIComponent(provider)}?${qs.toString()}`, {
+        method: "DELETE",
+      });
+      showToast(`已撤销 ${providerLabel(provider)} 接力凭据并退回参考区`);
+      await Promise.all([loadRelayStatus(), loadHealth(), loadOffers()]);
+    } catch (err) {
+      showToast(`撤销失败：${err.message}`, "err");
+      if (btn && btn.isConnected) btn.disabled = false;
+    }
+  }
+
+  function openRelayDrawer() {
+    state.relay.open = true;
+    state.relay.token = "";
+    const codeEl = el("relay-token-value");
+    if (codeEl) codeEl.textContent = "••••••••••••••••••••••••••••••••";
+    const copyBtn = el("relay-token-copy-btn");
+    if (copyBtn) copyBtn.disabled = true;
+    if (state.relay.data) renderRelayDrawer(state.relay.data);
+    const modal = el("relay-modal");
+    if (modal) modal.classList.remove("hidden");
+    loadRelayStatus();
+  }
+
+  function closeRelayDrawer() {
+    state.relay.open = false;
+    state.relay.token = "";
+    const codeEl = el("relay-token-value");
+    if (codeEl) codeEl.textContent = "••••••••••••••••••••••••••••••••";
+    const copyBtn = el("relay-token-copy-btn");
+    if (copyBtn) copyBtn.disabled = true;
+    const modal = el("relay-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
   /* -------- Lifecycle, Refresh & SSE -------- */
 
   async function loadAll() {
     const tasks = [loadHealth(), loadOffers(), loadIntents()];
+    if (el("relay-open-btn")) tasks.push(loadRelayStatus());
     if (state.trend.open) tasks.push(loadTrend());
     await Promise.all(tasks);
   }
@@ -3678,6 +3889,29 @@
       });
     });
 
+    const relayOpenBtn = el("relay-open-btn");
+    if (relayOpenBtn) relayOpenBtn.addEventListener("click", openRelayDrawer);
+    const relayCloseBtn = el("relay-close-btn");
+    if (relayCloseBtn) relayCloseBtn.addEventListener("click", closeRelayDrawer);
+    const relayModal = el("relay-modal");
+    if (relayModal) {
+      relayModal.addEventListener("click", (ev) => {
+        if (ev.target === relayModal) closeRelayDrawer();
+      });
+    }
+    const relayTokenFetchBtn = el("relay-token-fetch-btn");
+    if (relayTokenFetchBtn) {
+      relayTokenFetchBtn.addEventListener("click", () => fetchRelayToken(false));
+    }
+    const relayTokenCopyBtn = el("relay-token-copy-btn");
+    if (relayTokenCopyBtn) relayTokenCopyBtn.addEventListener("click", copyRelayToken);
+    const relayTokenRotateBtn = el("relay-token-rotate-btn");
+    if (relayTokenRotateBtn) {
+      relayTokenRotateBtn.addEventListener("click", () => fetchRelayToken(true));
+    }
+    const relayRefreshBtn = el("relay-refresh-btn");
+    if (relayRefreshBtn) relayRefreshBtn.addEventListener("click", loadRelayStatus);
+
     document.addEventListener("keydown", (ev) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
@@ -3685,7 +3919,13 @@
         else openCmdPalette();
         return;
       }
-      if (ev.key === "/" && !state.cmdOpen && !state.trend.open && !state.compareOpen) {
+      if (
+        ev.key === "/" &&
+        !state.cmdOpen &&
+        !state.trend.open &&
+        !state.compareOpen &&
+        !state.relay.open
+      ) {
         const active = document.activeElement;
         const tag = active && active.tagName ? active.tagName.toUpperCase() : "";
         if (!["INPUT", "TEXTAREA", "SELECT"].includes(tag)) {
@@ -3696,6 +3936,7 @@
       }
       if (ev.key === "Escape") {
         if (state.cmdOpen) closeCmdPalette();
+        else if (state.relay.open) closeRelayDrawer();
         else if (state.compareOpen) closeCompareDrawer();
         else if (state.trend.open) closeTrend();
       }

@@ -30,10 +30,15 @@ class AdapterError(Exception):
     """Sanitized failure for the scheduler. Never return an empty page on error."""
 
     def __init__(
-        self, *, status_code: int | None = None, retry_after_seconds: int | None = None
+        self,
+        *,
+        status_code: int | None = None,
+        retry_after_seconds: int | None = None,
+        captcha: bool = False,
     ) -> None:
         self.status_code = status_code
         self.retry_after_seconds = retry_after_seconds
+        self.captcha = captcha
         super().__init__(f"Offer read failed (status={status_code})")
 
 

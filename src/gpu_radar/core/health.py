@@ -8,10 +8,10 @@ from decimal import Decimal
 from typing import Literal
 
 from gpu_radar.core.models import ProviderHealth
-from gpu_radar.db.writer import Statement, Writer, event, stamp
+from gpu_radar.db.writer import Statement, Writer, event, invalidate_history, stamp
 
 type Clock = Callable[[], datetime]
-type Failure = Literal["auth", "rate_limit", "schema", "partial", "transport"]
+type Failure = Literal["auth", "rate_limit", "captcha", "schema", "partial", "transport"]
 
 
 def utcnow() -> datetime:
@@ -94,6 +94,23 @@ class HealthMonitor:
             )
         return current
 
+    def unconfigured_sql(self, scope: HealthKey) -> tuple[Statement, ...]:
+        now = self.clock()
+        state = scope.initial().model_copy(update={"auth_status": "unconfigured"})
+        return (
+            (
+                "INSERT INTO provider_health VALUES(?,?,NULL,NULL) ON CONFLICT(health_key) "
+                "DO UPDATE SET payload=excluded.payload,expires_at=NULL,retry_at=NULL",
+                (scope.key, state.model_dump_json()),
+            ),
+            ("UPDATE snapshots SET valid=0 WHERE health_key=?", (scope.key,)),
+            *invalidate_history(scope.key, now),
+            event("health", state.model_dump(mode="json"), now),
+        )
+
+    async def reset_unconfigured(self, scope: HealthKey) -> None:
+        await self.db.transaction(*self.unconfigured_sql(scope))
+
     async def invalidate_account(self, scope: HealthKey) -> tuple[Statement, ...]:
         """Pause a sibling endpoint without inventing a failed request for it."""
         saved = await self.db.health(scope.key)
@@ -118,6 +135,7 @@ class HealthMonitor:
         expiry: datetime | None = None,
         retry: datetime | None = None,
         pause: bool = False,
+        invalidate_auth: bool = False,
     ) -> tuple[Statement, ...]:
         """Return SQL to commit together with the corresponding snapshot or invalidation."""
         now = self.clock()
@@ -130,9 +148,10 @@ class HealthMonitor:
             status = "yellow" if expiry and expiry <= now else "green"
             auth = "public" if scope.account_id == "public" else "valid"
         else:
-            red = pause or old.status == "red" or failures >= 3 or failure in ("auth", "schema")
+            invalid = failure in ("auth", "captcha") or invalidate_auth
+            red = pause or old.status == "red" or failures >= 3 or invalid or failure == "schema"
             status = "red" if red else "yellow"
-            auth = "invalid" if failure == "auth" else old.auth_status
+            auth = "invalid" if invalid else old.auth_status
         state = ProviderHealth(
             product=scope.product,
             account_id=scope.account_id,

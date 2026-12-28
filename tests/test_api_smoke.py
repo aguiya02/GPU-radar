@@ -92,7 +92,7 @@ async def test_reject_and_redact(client: httpx.AsyncClient) -> None:
     rejected = await client.post(API + "/intents", json={**INTENT, "token": "private-value"})
     assert rejected.status_code == 422 and "private-value" not in rejected.text
     auth = await client.post(API + "/auth/sync", json={"token": "private-value"})
-    assert auth.status_code == 501 and "private-value" not in auth.text
+    assert auth.status_code == 401 and "private-value" not in auth.text
     assert (await client.get(API + "/events/stream?after=0&once=true")).text.find(
         "private-value"
     ) == -1

@@ -34,11 +34,20 @@ from gpu_radar.adapters.xiangongyun import (
     default_xiangongyun_query,
 )
 from gpu_radar.config import Settings
-from gpu_radar.core.health import Clock, utcnow
+from gpu_radar.core.health import Clock, Failure, HealthKey, utcnow
 from gpu_radar.core.models import Availability, GPUOffer, Intent
+from gpu_radar.core.relay import (
+    RELAY_PROVIDERS,
+    KeyringSecretStore,
+    MemorySecretStore,
+    RelayManager,
+    RelaySecretStore,
+    RelayService,
+)
 from gpu_radar.core.scheduler import (
     Priority,
     Refresh,
+    RelayPolicy,
     Scheduler,
     scope_of,
     source_id,
@@ -179,6 +188,7 @@ class Runtime:
         quiet: Quiet | None,
         limits: Mapping[str, Limit] | None,
         notification_info: dict[str, dict[str, object]] | None = None,
+        relay_store: RelaySecretStore | None = None,
     ) -> None:
         self.db = db
         self.scheduler = scheduler
@@ -192,6 +202,14 @@ class Runtime:
             if plan
             else None
         )
+        self.relay = RelayService(
+            RelayManager(relay_store if relay_store is not None else MemorySecretStore()),
+            scheduler,
+            frozenset(v.get_secret_value() for v in settings.credentials.values()),
+        )
+        if self.queue:
+            scheduler.relay_alert = self.relay_alert
+            scheduler.wake_notifications = self.queue.wake
         self.board = Board(
             db,
             scheduler.health,
@@ -220,7 +238,48 @@ class Runtime:
             )
         return info
 
+    def relay_alert(
+        self, scope: HealthKey, reason: Failure, now: datetime
+    ) -> tuple[Statement, ...]:
+        if not self.queue:
+            return ()
+        platform = RELAY_PROVIDERS[scope.product]
+        label = {"auth": "身份验证失败", "captcha": "需要验证码", "rate_limit": "请求限流"}[reason]
+        uid = "relay:" + uuid4().hex
+        message = Notification(
+            event_id=uid,
+            recipient_id=self.recipient,
+            title="GPU Radar 登录态熔断提醒",
+            body=(
+                f"{platform.display_name} 登录态已过期或触发风控（{label}），"
+                "请在 Chrome 登录后点一键接力恢复"
+            ),
+            deep_link=platform.console_url,
+        )
+        return (
+            event(
+                "relay_circuit",
+                {"provider": scope.product, "account_alias": scope.account_id},
+                now,
+                uid,
+            ),
+            *enqueue_sql(self.queue.plan, message, NoticePriority.P1, now),
+        )
+
     async def recheck(self, message: Notification) -> Review | bool | None:
+        if message.event_id.startswith("relay:"):
+            # Quiet hours and quotas can delay delivery beyond recovery or even a new cycle.
+            return bool(
+                await self.db.read(
+                    """SELECT 1 FROM events e JOIN relay_sessions s
+                   ON s.provider=json_extract(e.payload,'$.provider')
+                   AND s.account_alias=json_extract(e.payload,'$.account_alias')
+                   WHERE e.event_id=? AND e.kind='relay_circuit' AND s.status='circuit_open'
+                   AND NOT EXISTS (SELECT 1 FROM events later WHERE later.seq>e.seq
+                       AND later.kind=e.kind AND later.payload=e.payload)""",
+                    message.event_id,
+                )
+            )
         async with self.board.lock:
             rows = await self.db.read(
                 "SELECT m.intent_id,m.target,e.payload FROM matches m "
@@ -418,6 +477,8 @@ class Runtime:
         query = next((q for q in self.scheduler.adapters if source_id(q) == item.source), None)
         if query is None:
             raise HTTPException(404, "Unknown source")
+        if query in self.scheduler.relay_policies:
+            raise HTTPException(409, "Sync a new relay session first")
         async with self.probe_lock:
             saved = await self.db.health(scope_of(query).key)
             if not saved or saved[0].status != "red":
@@ -430,6 +491,10 @@ class Runtime:
             async with self.board.lock:
                 await self.check_intents()
             return result
+
+    async def check_relay_intents(self) -> None:
+        async with self.board.lock:
+            await self.check_intents()
 
     async def refresh(self, priority: Priority = Priority.MANUAL) -> list[Refresh]:
         async def fetch(query: OfferQuery) -> Refresh:
@@ -521,6 +586,8 @@ def create_app(
     recipient_id: str = "local",
     quiet: Quiet | None = None,
     limits: Mapping[str, Limit] | None = None,
+    relay_store: RelaySecretStore | None = None,
+    relay_policies: Mapping[OfferQuery, RelayPolicy] | None = None,
 ) -> FastAPI:
     if mock and adapters:
         raise ValueError("Select either mock or injected adapters")
@@ -537,6 +604,8 @@ def create_app(
         recipient_id=recipient_id,
         quiet=quiet,
         limits=limits,
+        relay_store=relay_store,
+        relay_policies=relay_policies,
     )
 
 
@@ -580,6 +649,8 @@ def _build_app(
     recipient_id: str = "local",
     quiet: Quiet | None = None,
     limits: Mapping[str, Limit] | None = None,
+    relay_store: RelaySecretStore | None = None,
+    relay_policies: Mapping[OfferQuery, RelayPolicy] | None = None,
 ) -> FastAPI:
     secrets = frozenset(v.get_secret_value() for v in config.credentials.values())
     validate_identifier_alias(recipient_id, field_name="recipient_id", forbidden_secrets=secrets)
@@ -626,7 +697,20 @@ def _build_app(
             db = await stack.enter_async_context(Writer(path))
             if mock:
                 await _seed_mock_history(db, clock())
-            scheduler = Scheduler(db, sources, clock=clock, forbidden_secrets=secrets)
+            policies = dict(relay_policies or {})
+            for query in sources:
+                if platform := RELAY_PROVIDERS.get(query.product):
+                    policies.setdefault(
+                        query, RelayPolicy(platform.min_interval_seconds, platform.jitter_seconds)
+                    )
+            scheduler = Scheduler(
+                db,
+                sources,
+                clock=clock,
+                forbidden_secrets=secrets,
+                relay_policies=policies,
+                relay_unconfigured=set(policies),
+            )
             runtime = Runtime(
                 db,
                 scheduler,
@@ -637,9 +721,14 @@ def _build_app(
                 quiet,
                 limits,
                 notification_info=notify_info,
+                relay_store=relay_store
+                if relay_store is not None
+                else (KeyringSecretStore() if live else MemorySecretStore()),
             )
             app.state.board = runtime.board
             app.state.runtime = runtime
+            app.state.relay = runtime.relay
+            await runtime.relay.restore()
             await scheduler.start()
             try:
                 await runtime.refresh(Priority.SCAN)

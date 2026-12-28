@@ -610,6 +610,70 @@ class Writer:
             datetime.fromisoformat(retry) if retry else None,
         )
 
+    async def relay_sessions(self) -> Rows:
+        return await self.read("SELECT * FROM relay_sessions ORDER BY provider,account_alias")
+
+    async def save_relay_session(
+        self,
+        provider: str,
+        account_alias: str,
+        source_origin: str,
+        cookie_count: int,
+        header_names: tuple[str, ...],
+        synced_at: datetime,
+    ) -> None:
+        # A new token alone doesn't close a circuit. Only publishing a good probe does.
+        await self.transaction(
+            (
+                """INSERT INTO relay_sessions
+               (provider,account_alias,source_origin,cookie_count,header_names,status,synced_at)
+               VALUES(?,?,?,?,?,'synced_standby',?)
+               ON CONFLICT(provider,account_alias) DO UPDATE SET
+               source_origin=excluded.source_origin,cookie_count=excluded.cookie_count,
+               header_names=excluded.header_names,synced_at=excluded.synced_at,
+               status=CASE WHEN status='circuit_open' THEN status ELSE excluded.status END""",
+                (
+                    provider,
+                    account_alias,
+                    source_origin,
+                    cookie_count,
+                    json.dumps(sorted(header_names)),
+                    stamp(synced_at),
+                ),
+            )
+        )
+
+    async def delete_relay_session(
+        self, provider: str, account_alias: str, *, extra: tuple[Statement, ...] = ()
+    ) -> None:
+        await self.transaction(
+            (
+                "DELETE FROM relay_sessions WHERE provider=? AND account_alias=?",
+                (provider, account_alias),
+            ),
+            *extra,
+        )
+
+    async def mark_relay_circuit_open(
+        self,
+        provider: str,
+        account_alias: str,
+        reason: str,
+        now: datetime,
+        *,
+        extra: tuple[Statement, ...] = (),
+    ) -> None:
+        if reason not in {"auth", "captcha", "rate_limit"}:
+            raise ValueError("Invalid relay failure")
+        await self.transaction(
+            (
+                "UPDATE relay_sessions SET status='circuit_open',last_error_reason=?,"
+                "last_error_at=? WHERE provider=? AND account_alias=?",
+                (reason, stamp(now), provider, account_alias),
+            ),
+            *extra,
+        )
+
     async def deliveries(self, event_id: str, recipient_id: str) -> dict[str, str]:
         rows = await self.read(
             "SELECT channel,status FROM notifications WHERE event_id=? AND recipient_id=?",
