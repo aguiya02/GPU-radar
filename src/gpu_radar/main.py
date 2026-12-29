@@ -18,6 +18,12 @@ from gpu_radar.adapters.aigalaxy import (
     AigalaxyAdapter,
     default_aigalaxy_query,
 )
+from gpu_radar.adapters.autodl import (
+    AUTODL_MACHINE_LIST_URL,
+    AUTODL_PROVIDER,
+    AutoDLAdapter,
+    default_autodl_query,
+)
 from gpu_radar.adapters.base import OfferPage, OfferQuery, ReadOnlyAdapter
 from gpu_radar.adapters.compshare import (
     COMPSHARE_API_URL,
@@ -77,15 +83,21 @@ def _endpoint(url: httpx.URL) -> tuple[str, bytes, bytes]:
 
 _PRIVATE_ENDPOINTS = frozenset(
     _endpoint(httpx.URL(url))
-    for url in (COMPSHARE_API_URL, WECHAT_CREDENTIAL_URL, WECHAT_TEMPLATE_SEND_URL)
+    for url in (
+        COMPSHARE_API_URL,
+        WECHAT_CREDENTIAL_URL,
+        WECHAT_TEMPLATE_SEND_URL,
+        AUTODL_MACHINE_LIST_URL,
+        "https://autodl.com/api/v1/user/machine/list",
+    )
 )
 
 
 async def _isolate_public_request(request: httpx.Request) -> None:
     """Run after HTTPX merges client headers and cookies, including on redirects."""
     if _endpoint(request.url) not in _PRIVATE_ENDPOINTS:
-        request.headers.pop("Cookie", None)
-        request.headers.pop("Authorization", None)
+        for header in ("Cookie", "Authorization", "X-Token", "X-Auth-Token", "Token"):
+            request.headers.pop(header, None)
 
 
 MOCK_QUERY = OfferQuery(
@@ -189,6 +201,8 @@ class Runtime:
         limits: Mapping[str, Limit] | None,
         notification_info: dict[str, dict[str, object]] | None = None,
         relay_store: RelaySecretStore | None = None,
+        *,
+        relay_manager: RelayManager | None = None,
     ) -> None:
         self.db = db
         self.scheduler = scheduler
@@ -202,8 +216,12 @@ class Runtime:
             if plan
             else None
         )
+        if relay_manager is None:
+            relay_manager = RelayManager(
+                relay_store if relay_store is not None else MemorySecretStore()
+            )
         self.relay = RelayService(
-            RelayManager(relay_store if relay_store is not None else MemorySecretStore()),
+            relay_manager,
             scheduler,
             frozenset(v.get_secret_value() for v in settings.credentials.values()),
         )
@@ -421,6 +439,7 @@ class Runtime:
                 AIGALAXY_PROVIDER: "智星云",
                 XIANGONGYUN_PROVIDER: "仙宫云",
                 COMPSHARE_PROVIDER: "优云智算",
+                AUTODL_PROVIDER: "AutoDL",
             }.get(offer.provider, offer.provider)
             label = f"{platform}/{offer.region}/{offer.gpu_model_norm}".replace("，", " ")
             cost = Decimal(units).scaleb(-6)
@@ -609,12 +628,17 @@ def create_app(
     )
 
 
-def create_live_app(settings: Settings | None = None, *, clock: Clock = utcnow) -> FastAPI:
+def create_live_app(
+    settings: Settings | None = None,
+    *,
+    clock: Clock = utcnow,
+    relay_store: RelaySecretStore | None = None,
+) -> FastAPI:
     """Query MatPool, GpuHome, AI Galaxy and Xiangongyun without login.
 
-    Enable CompShare and notifications when configured.
+    Enable CompShare and notifications when configured, and AutoDL after local relay.
     """
-    return _build_app(settings or Settings.from_env(), clock, live=True)
+    return _build_app(settings or Settings.from_env(), clock, live=True, relay_store=relay_store)
 
 
 def _describe_notifications(
@@ -663,6 +687,10 @@ def _build_app(
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         path = config.data_dir / ("mock.sqlite3" if mock else "radar.sqlite3")
         async with AsyncExitStack() as stack:
+            store = relay_store
+            if store is None:
+                store = KeyringSecretStore() if live else MemorySecretStore()
+            relay_manager = RelayManager(store)
             sources = dict(registry or {})
             plan = delivery_plan
             desktop_supported = is_desktop_toast_supported()
@@ -685,6 +713,11 @@ def _build_app(
                     sources[default_compshare_query(account_id=alias)] = CompShareAdapter(
                         client, compshare, clock=clock
                     )
+                sources[default_autodl_query()] = AutoDLAdapter(
+                    client,
+                    lambda alias: relay_manager.get_credentials(AUTODL_PROVIDER, alias),
+                    clock=clock,
+                )
                 wechat = WeChatSandboxConfig.from_settings(config)
                 if wechat is not None:
                     plan = DeliveryPlan(
@@ -721,9 +754,7 @@ def _build_app(
                 quiet,
                 limits,
                 notification_info=notify_info,
-                relay_store=relay_store
-                if relay_store is not None
-                else (KeyringSecretStore() if live else MemorySecretStore()),
+                relay_manager=relay_manager,
             )
             app.state.board = runtime.board
             app.state.runtime = runtime
@@ -766,7 +797,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--live",
         action="store_true",
         help="Query MatPool, GpuHome, AI Galaxy and Xiangongyun without login, "
-        "plus CompShare and alerts when configured",
+        "plus CompShare and alerts when configured, and AutoDL after local relay",
     )
     args = parser.parse_args(argv)
     app = create_live_app() if args.live else create_mock_app()

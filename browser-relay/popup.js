@@ -171,8 +171,10 @@
         });
         if (resp && resp.ok) {
           const probe = resp.data && resp.data.probe_status ? ` · ${resp.data.probe_status}` : "";
+          const apiTag =
+            typeof resp.chromeCookieCount === "number" ? `(API:${resp.chromeCookieCount})` : "";
           showFeedback(
-            `已同步 ${resp.data?.display_name || ""} 只读会话（${resp.cookieCount} Cookie / ${(resp.headerNames || []).length} 头${probe}），可关闭当前网页。`,
+            `已同步 ${resp.data?.display_name || ""} 只读会话（${resp.cookieCount} Cookie${apiTag} / ${(resp.headerNames || []).length} 头${probe}），可关闭当前网页。`,
             "ok"
           );
           await refreshStatus();

@@ -101,11 +101,18 @@ if (cookies.length !== 1 || cookies[0].name !== "sid" || cookies[0].domain !== "
 // 3. Header & SPA storage allowlist checks
 const spaHeaders = api.extractSpaAuthHeadersFromStorage([
   ["user_email", "ignore@example.com"],
-  ["token", "jwt-sample-123"],
+  ["token", '"jwt-sample-123"'],
   ["x-token", "xt-456"],
 ]);
 if (spaHeaders.authorization !== "Bearer jwt-sample-123" || spaHeaders["x-token"] !== "xt-456") {
   throw new Error("SPA header extraction failed: " + JSON.stringify(spaHeaders));
+}
+const rawSpaHeaders = api.extractSpaAuthHeadersFromStorage(
+  [["token", '"raw-autodl-jwt"']],
+  { rawAuthorization: true }
+);
+if (rawSpaHeaders.authorization !== "raw-autodl-jwt") {
+  throw new Error("Raw SPA header extraction failed: " + JSON.stringify(rawSpaHeaders));
 }
 const cleanHeaders = api.sanitizeAuthHeaders({
   Authorization: "Bearer abc",
@@ -166,6 +173,12 @@ if (Object.keys(cleanHeaders).join(",") !== "authorization") {
     sentBody.headers.authorization !== "Bearer abc"
   ) {
     throw new Error("Unexpected sync payload: " + captured.opts.body);
+  }
+
+  // document.cookie fallback parser extracts non-HttpOnly cookies cleanly
+  const parsedDoc = api.parseDocumentCookieString("a=1; token=abc=def; bad", "www.autodl.com");
+  if (parsedDoc.length !== 2 || parsedDoc[1].value !== "abc=def") {
+    throw new Error("document.cookie parse failed: " + JSON.stringify(parsedDoc));
   }
 
   const unauthRes = await api.syncRelaySession({

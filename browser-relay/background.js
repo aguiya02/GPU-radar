@@ -15,6 +15,7 @@
       displayName: "AutoDL",
       allowedHosts: Object.freeze(["autodl.com", "www.autodl.com"]),
       consoleUrl: "https://www.autodl.com/market/list",
+      rawAuthorization: true,
     }),
     Object.freeze({
       provider: "gpushare",
@@ -94,7 +95,9 @@
           displayName: spec.displayName,
           allowedHosts: spec.allowedHosts,
           consoleUrl: spec.consoleUrl,
+          rawAuthorization: Boolean(spec.rawAuthorization),
           sourceOrigin: `https://${host}`,
+          host,
         };
       }
     }
@@ -148,13 +151,32 @@
     return out;
   }
 
-  function extractSpaAuthHeadersFromStorage(storageEntries) {
+  function parseDocumentCookieString(rawCookieStr, host) {
+    if (typeof rawCookieStr !== "string" || !rawCookieStr.trim() || !host) return [];
+    const out = [];
+    for (const part of rawCookieStr.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const name = part.slice(0, idx).trim();
+      const value = part.slice(idx + 1).trim();
+      if (name && value) {
+        out.push({ name, value, domain: host, path: "/" });
+      }
+    }
+    return out;
+  }
+
+  function extractSpaAuthHeadersFromStorage(storageEntries, options = {}) {
+    const rawAuthorization = Boolean(options && options.rawAuthorization);
     const raw = {};
     if (!Array.isArray(storageEntries)) return raw;
     for (const entry of storageEntries) {
       if (!Array.isArray(entry) || entry.length < 2) continue;
       const key = String(entry[0] || "").trim().toLowerCase();
-      const val = typeof entry[1] === "string" ? entry[1].trim() : "";
+      let val = typeof entry[1] === "string" ? entry[1].trim() : "";
+      if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+        val = val.slice(1, -1).trim();
+      }
       if (!SAFE_STORAGE_KEYS.has(key) || !val || val.length > MAX_VALUE_LEN) continue;
       if (!isPrintableAscii(val) || /[\r\n]/.test(val)) continue;
       if (key === "authorization") {
@@ -162,7 +184,11 @@
       } else if (key === "x-token" || key === "x-auth-token") {
         raw[key] = val;
       } else if (!raw.authorization) {
-        raw.authorization = val.toLowerCase().startsWith("bearer ") ? val : `Bearer ${val}`;
+        if (rawAuthorization) {
+          raw.authorization = val.toLowerCase().startsWith("bearer ") ? val.slice(7).trim() : val;
+        } else {
+          raw.authorization = val.toLowerCase().startsWith("bearer ") ? val : `Bearer ${val}`;
+        }
       }
     }
     return sanitizeAuthHeaders(raw);
@@ -282,16 +308,72 @@
     }
   }
 
-  async function collectCookiesForHosts(allowedHosts) {
-    const all = [];
-    for (const host of allowedHosts) {
-      const list = await chrome.cookies.getAll({ domain: host });
-      all.push(...list);
+  async function resolveStoreIdForTab(tab) {
+    if (tab && tab.cookieStoreId) return tab.cookieStoreId;
+    if (tab && typeof tab.id === "number" && chrome.cookies && chrome.cookies.getAllCookieStores) {
+      try {
+        const stores = await chrome.cookies.getAllCookieStores();
+        const found = stores.find((s) => Array.isArray(s.tabIds) && s.tabIds.includes(tab.id));
+        if (found && found.id) return found.id;
+      } catch {
+        // Fallback to default store
+      }
     }
-    return filterProviderCookies(all, allowedHosts);
+    return undefined;
   }
 
-  async function collectSpaTokensFromTab(tabId) {
+  async function collectCookiesForTab(tab, matched) {
+    const apiCookies = [];
+    const storeId = await resolveStoreIdForTab(tab);
+    const storeOpt = storeId ? { storeId } : {};
+    if (tab && typeof tab.url === "string" && tab.url) {
+      try {
+        apiCookies.push(...(await chrome.cookies.getAll({ url: tab.url, ...storeOpt })));
+      } catch {
+        // Ignore and continue with domain/document fallback
+      }
+      try {
+        apiCookies.push(
+          ...(await chrome.cookies.getAll({ url: tab.url, partitionKey: {}, ...storeOpt }))
+        );
+      } catch {
+        // Older Chrome without partitionKey support
+      }
+    }
+    for (const host of matched.allowedHosts) {
+      try {
+        apiCookies.push(...(await chrome.cookies.getAll({ domain: host, ...storeOpt })));
+      } catch {
+        // Ignore host query failure
+      }
+      try {
+        apiCookies.push(
+          ...(await chrome.cookies.getAll({ domain: host, partitionKey: {}, ...storeOpt }))
+        );
+      } catch {
+        // Older Chrome without partitionKey support
+      }
+    }
+    const all = [...apiCookies];
+    if (tab && typeof tab.id === "number") {
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => (typeof document.cookie === "string" ? document.cookie : ""),
+        });
+        const rawDocCookie = Array.isArray(res) && res[0] ? res[0].result : "";
+        all.push(...parseDocumentCookieString(rawDocCookie, matched.host));
+      } catch {
+        // Ignore if tab scripting is unavailable
+      }
+    }
+    return {
+      chromeCookieCount: apiCookies.length,
+      cookies: filterProviderCookies(all, matched.allowedHosts),
+    };
+  }
+
+  async function collectSpaTokensFromTab(tabId, options = {}) {
     try {
       const results = await chrome.scripting.executeScript({
         target: { tabId },
@@ -318,7 +400,7 @@
         args: [Array.from(SAFE_STORAGE_KEYS)],
       });
       const first = Array.isArray(results) && results[0] ? results[0].result : [];
-      return extractSpaAuthHeadersFromStorage(first);
+      return extractSpaAuthHeadersFromStorage(first, options);
     } catch {
       return {};
     }
@@ -353,9 +435,13 @@
             typeof message.accountAlias === "string" && message.accountAlias.trim()
               ? message.accountAlias.trim()
               : stored.accountAlias || DEFAULT_ACCOUNT_ALIAS;
-          const cookies = await collectCookiesForHosts(matched.allowedHosts);
+          const { chromeCookieCount, cookies } = await collectCookiesForTab(tab, matched);
           const headers =
-            typeof tab.id === "number" ? await collectSpaTokensFromTab(tab.id) : {};
+            typeof tab.id === "number"
+              ? await collectSpaTokensFromTab(tab.id, {
+                  rawAuthorization: matched.rawAuthorization,
+                })
+              : {};
           const res = await syncRelaySession({
             provider: matched.provider,
             accountAlias,
@@ -364,6 +450,9 @@
             headers,
             pairingToken,
           });
+          if (res && typeof res === "object") {
+            res.chromeCookieCount = chromeCookieCount;
+          }
           sendResponse(res);
         })().catch(() => {
           sendResponse({ ok: false, status: 0, error: "读取会话失败，请刷新目标页面后重试" });
@@ -381,6 +470,7 @@
     PROVIDERS,
     matchProviderFromUrl,
     filterProviderCookies,
+    parseDocumentCookieString,
     sanitizeAuthHeaders,
     extractSpaAuthHeadersFromStorage,
     normalizeAccountAlias,

@@ -2,9 +2,12 @@
 
 import asyncio
 import json
+import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
@@ -12,6 +15,7 @@ import httpx
 import pytest
 import respx
 from pydantic import SecretStr
+from respx.models import Call
 
 from gpu_radar.adapters.aigalaxy import (
     AIGALAXY_CONSOLE_URL,
@@ -19,6 +23,15 @@ from gpu_radar.adapters.aigalaxy import (
     AIGALAXY_PRICEINFO_URL,
     AIGALAXY_SELECTOR_URL,
     AigalaxyAdapter,
+)
+from gpu_radar.adapters.autodl import (
+    AUTODL_DEFAULT_APP_VERSION,
+    AUTODL_MACHINE_LIST_URL,
+    AUTODL_MARKET_URL,
+    AUTODL_PROVIDER,
+    AUTODL_REGION_LIST_URL,
+    AutoDLAdapter,
+    default_autodl_query,
 )
 from gpu_radar.adapters.compshare import COMPSHARE_API_URL, CompShareAdapter
 from gpu_radar.adapters.gpuhome import (
@@ -35,7 +48,9 @@ from gpu_radar.adapters.xiangongyun import (
 )
 from gpu_radar.config import Settings
 from gpu_radar.core.models import validate_deep_link
-from gpu_radar.main import Runtime, create_live_app, main
+from gpu_radar.core.relay import DEFAULT_ALIAS, MemorySecretStore, RelayManager
+from gpu_radar.core.scheduler import source_id
+from gpu_radar.main import Runtime, create_app, create_live_app, main
 from gpu_radar.notifier.desktop import DesktopToastChannel
 from gpu_radar.notifier.wechat_sandbox import (
     WECHAT_CREDENTIAL_URL,
@@ -170,6 +185,7 @@ async def test_live_market_and_notifications(tmp_path: Path, key_count: int, des
                 "gpuhome_gpu": "green",
                 "aigalaxy_gpu": "green",
                 "xiangongyun_gpu": "green",
+                "autodl": "gray",
             }
             assert centers.call_count == skus.call_count == 1
             assert all(route.call_count == 1 for route in posts.values())
@@ -246,6 +262,262 @@ async def test_live_market_and_notifications(tmp_path: Path, key_count: int, des
                 assert len(messages) == 4
             assert toast.await_count == (4 if desktop and key_count == 4 else 0)
         assert shared.is_closed
+
+
+AUTODL_REGIONS: dict[str, object] = {
+    "code": "Success",
+    "data": [
+        {"region_sign": "west-B", "region_name": "西北B区", "visible": "all"},
+        {"region_sign": "west-X", "region_name": "西北企业区", "visible": "enterprise"},
+    ],
+}
+
+
+def autodl_payload() -> dict[str, object]:
+    machine = {
+        "machine_id": "offline-5090",
+        "machine_name": "a***3",
+        "machine_alias": "F19机",
+        "machine_source": "dfgx",
+        "health_status": 0,
+        "heart_status": 0,
+        "on_line": 2,
+        "region_name": "西北B区",
+        "gpu_name": "RTX 5090",
+        "gpu_number": 8,
+        "gpu_memory": 32 * 1024**3,
+        "gpu_used": 7,
+        "gpu_idle_num": 1,
+        "chip_corp": "nvidia",
+        "cpu_arch": "x86",
+        "cpu_per_gpu": 16,
+        "mem_per_gpu": 92 * 1024**3,
+        "max_instance_disk_size": 50 * 1024**3,
+        "disk_type": "SSD",
+        "payg": True,
+        "payg_price": 2500,
+        "user_visible_limit": False,
+    }
+    return {"code": "Success", "data": {"list": [machine]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["auth", "captcha"])
+async def test_live_autodl_relay_sync_offers_circuit_break_and_revoke(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, reason: str
+) -> None:
+    now = NOW
+    caplog.set_level(logging.DEBUG)
+    store = MemorySecretStore()
+    settings = Settings(data_dir=tmp_path, credentials={k: SecretStr("offline") for k in KEYS})
+    app = create_live_app(settings, clock=lambda: now, relay_store=store)
+    source = source_id(default_autodl_query())
+    cookie_value = "offline-autodl-cookie-marker"
+    sync_path = "auth/sync"
+
+    async def check_status(
+        client: httpx.AsyncClient, status: str, health: str, failure: str | None = None
+    ) -> None:
+        providers = (await client.get("auth/status")).json()["providers"]
+        (item,) = [p for p in providers if p["provider"] == AUTODL_PROVIDER]
+        assert item["adapter_mounted"] and item["account_alias"] == DEFAULT_ALIAS
+        assert item["configured"] is (status != "unconfigured")
+        assert item["status"] == status and item["health_status"] == health
+        assert item["min_interval_seconds"] == 60 and item["last_error_reason"] == failure
+        assert item["cookie_count"] == int(status != "unconfigured")
+        states = {p["product"]: p for p in (await client.get("health")).json()["providers"]}
+        assert states["autodl"]["status"] == health
+        assert (
+            states["autodl"]["auth_status"]
+            == {"gray": "unconfigured", "green": "valid", "red": "invalid"}[health]
+        )
+        for name in ("matpool_gpu", "gpuhome_gpu", "aigalaxy_gpu", "xiangongyun_gpu"):
+            assert states[name]["status"] == "green"
+
+    with (
+        respx.mock(assert_all_mocked=True, assert_all_called=True) as router,
+        patch("gpu_radar.main.is_desktop_toast_supported", return_value=True),
+        patch.object(DesktopToastChannel, "send", return_value=True) as toast,
+        patch("gpu_radar.main.KeyringSecretStore", side_effect=AssertionError("real vault")),
+    ):
+        public = [
+            router.get(MATPOOL_MARKET_URL).respond(200, text=MARKET),
+            router.get(GPUHOME_DATACENTERS_URL).respond(200, json=DATACENTERS),
+            router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 298)),
+            router.get(AUTODL_REGION_LIST_URL).respond(200, json=AUTODL_REGIONS),
+            *mock_public_posts(router, "A100", "RTX 4090").values(),
+        ]
+        autodl = router.post(AUTODL_MACHINE_LIST_URL).respond(200, json=autodl_payload())
+        router.get(WECHAT_CREDENTIAL_URL).respond(200, json={"access_token": "offline"})
+        wechat = router.post(WECHAT_TEMPLATE_SEND_URL).respond(200, json={"errcode": 0})
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765/api/v1/"
+            ) as client,
+        ):
+            runtime: Runtime = app.state.runtime
+            assert runtime.queue and runtime.relay.manager.store is store
+            await check_status(client, "unconfigured", "gray")
+            assert len((await client.get("offers")).json()["live"]) == 4
+            assert not autodl.called
+            pairing = (await client.post("auth/pairing-token", json={"rotate": False})).json()
+            async with asyncio.timeout(1):
+                synced = await client.post(
+                    sync_path,
+                    headers={
+                        "Origin": "chrome-extension://" + "a" * 32,
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Radar-Relay-Token": pairing["token"],
+                    },
+                    json={
+                        "provider": "autodl",
+                        "source_origin": "https://www.autodl.com",
+                        "cookies": [
+                            {"name": "sid", "domain": "www.autodl.com", "value": cookie_value}
+                        ],
+                    },
+                )
+            assert synced.status_code == 200 and synced.json()["status"] == "active"
+            assert synced.json()["probe_status"] == "published" and autodl.call_count == 1
+            await check_status(client, "active", "green")
+            ranked = (await client.get("offers?runtime_minutes=120")).json()["live"]
+            assert [(r["provider"], Decimal(r["effective_task_cost"])) for r in ranked] == [
+                ("matpool", Decimal("4.38")),
+                ("autodl", Decimal("5.00")),
+                ("aigalaxy", Decimal("5.50")),
+                ("gpuhome", Decimal("5.96")),
+                ("xiangongyun", Decimal("6.20")),
+            ]
+            row = ranked[1]
+            assert row["gpu_model_norm"] == "RTX 5090" and row["access_mode"] == "AUTH_READONLY"
+            assert row["source"] == source and row["deep_link"] == AUTODL_MARKET_URL
+            assert (
+                await client.post(
+                    "intents",
+                    json={"gpu_model_norm": "RTX 5090", "gpu_count": 1, "runtime_minutes": 120},
+                )
+            ).status_code == 201
+            await runtime.queue.drain()
+            assert toast.await_count == wechat.call_count == 1
+            assert toast.await_args is not None
+            assert toast.await_args.args[0].body.startswith("AutoDL/西北B区/RTX 5090")
+
+            now += timedelta(seconds=30)
+            results = (await client.post("refresh")).json()["results"]
+            (cooling,) = [r for r in results if r["source"] == source]
+            assert cooling["status"] == "cooldown" and autodl.call_count == 1
+            now = datetime.fromisoformat(cooling["retry_at"])
+            assert 60 <= (now - NOW).total_seconds() <= 75
+            if reason == "auth":
+                autodl.respond(401, text="Unauthorized")
+            else:
+                autodl.respond(200, text="<html><body>请完成滑块验证 captcha</body></html>")
+            results = (await client.post("refresh")).json()["results"]
+            assert [r["status"] for r in results if r["source"] == source] == ["circuit_open"]
+            await check_status(client, "circuit_open", "red", reason)
+            assert not (await runtime.db.snapshot(source))[1]
+            board = (await client.get("offers")).json()
+            assert len(board["live"]) == 4 and board["reference"][0]["source"] == source
+            assert board["reference"][0]["availability"] == "unknown"
+            await runtime.queue.drain()
+            jobs = await runtime.db.read(
+                "SELECT group_name,priority,status,message FROM notifications "
+                "WHERE event_id LIKE 'relay:%'"
+            )
+            assert len(jobs) == 2 and {j["group_name"] for j in jobs} == {"desktop", "wechat"}
+            for job in jobs:
+                assert job["priority"] == "P1" and job["status"] == "sent"
+                msg = json.loads(job["message"])
+                assert msg["title"] == "GPU Radar 登录态熔断提醒"
+                assert "AutoDL" in msg["body"] and msg["deep_link"] == AUTODL_MARKET_URL
+            now += timedelta(minutes=5)
+            await client.post("refresh")
+            await runtime.queue.drain()
+            assert toast.await_count == wechat.call_count == 2
+            assert (await client.delete(sync_path + "/autodl")).json()["revoked"]
+            assert runtime.relay.manager.get_credentials(AUTODL_PROVIDER) is None
+            assert not await runtime.db.relay_sessions()
+            assert not (await runtime.db.snapshot(source))[1]
+            await client.post("refresh")
+            await check_status(client, "unconfigured", "gray")
+            assert autodl.call_count == 2
+            for call in cast(Sequence[Call], autodl.calls):
+                assert call.request.headers["cookie"] == "sid=" + cookie_value
+                assert call.request.headers["appversion"] == AUTODL_DEFAULT_APP_VERSION
+                assert json.loads(call.request.content)["charge_type"] == "payg"
+            for route in public:
+                assert route.called
+                for call in cast(Sequence[Call], route.calls):
+                    assert "cookie" not in call.request.headers
+                    assert "authorization" not in call.request.headers
+            stream = await client.get("events/stream?after=0&once=true")
+            for value in (cookie_value, pairing["token"]):
+                assert value not in synced.text + stream.text + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_live_autodl_restores_standby_and_scopes_private_endpoints(tmp_path: Path) -> None:
+    # Simulate upgrading a T2-A installation with a session but no mounted adapter.
+    store = MemorySecretStore()
+    settings = Settings(data_dir=tmp_path)
+    previous = create_app(settings, clock=lambda: NOW, relay_store=store)
+    async with (
+        previous.router.lifespan_context(previous),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=previous), base_url="http://127.0.0.1/api/v1/"
+        ) as client,
+    ):
+        token = (await client.post("auth/pairing-token")).json()["token"]
+        sync = await client.post(
+            "auth/sync",
+            headers={"X-Radar-Relay-Token": token},
+            json={
+                "provider": "autodl",
+                "source_origin": "https://www.autodl.com",
+                "cookies": [{"name": "sid", "domain": ".autodl.com", "value": "restored"}],
+            },
+        )
+        assert sync.json()["status"] == "synced_standby"
+
+    with (
+        respx.mock(assert_all_mocked=True, assert_all_called=True) as router,
+        patch("gpu_radar.main.AutoDLAdapter", wraps=AutoDLAdapter) as adapter,
+        patch("gpu_radar.main.RelayManager", wraps=RelayManager) as manager,
+    ):
+        router.get(MATPOOL_MARKET_URL).respond(200, text=MARKET)
+        router.get(GPUHOME_DATACENTERS_URL).respond(200, json=DATACENTERS)
+        router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 298))
+        router.get(AUTODL_REGION_LIST_URL).respond(200, json=AUTODL_REGIONS)
+        mock_public_posts(router, "A100", "RTX 4090")
+        machine = router.post(AUTODL_MACHINE_LIST_URL).respond(200, json=autodl_payload())
+        app = create_live_app(settings, clock=lambda: NOW, relay_store=store)
+        async with app.router.lifespan_context(app):
+            manager.assert_called_once_with(store)
+            runtime: Runtime = app.state.runtime
+            assert machine.call_count == 1
+            assert (
+                cast(Sequence[Call], machine.calls)[0].request.headers["cookie"] == "sid=restored"
+            )
+            assert (await runtime.db.relay_sessions())[0]["status"] == "active"
+            shared: httpx.AsyncClient = adapter.call_args.args[0]
+            # Exercise the live client's actual hook with synthetic headers, entirely offline.
+            headers = {
+                "Cookie": "sid=fixture",
+                "Authorization": "Bearer fixture",
+                "X-Token": "fixture",
+            }
+            for url, allowed in (
+                ("https://autodl.com/api/v1/user/machine/list", True),
+                (AUTODL_MACHINE_LIST_URL + "/other", False),
+                ("https://autodl.com/market/list", False),
+                ("https://autodl.com.example.org/api/v1/user/machine/list", False),
+                ("http://autodl.com/api/v1/user/machine/list", False),
+            ):
+                router.post(url).respond(204)
+                sent = (await shared.post(url, headers=headers)).request.headers
+                for name, value in headers.items():
+                    assert sent.get(name) == (value if allowed else None)
 
 
 @pytest.mark.asyncio
@@ -599,7 +871,14 @@ async def test_public_redirects_and_refresh_keep_private_sessions(tmp_path: Path
                     "intents", json={"gpu_model_norm": "A30", "gpu_count": 1, "runtime_minutes": 60}
                 )
                 assert response.status_code == 201
-            assert [r["status"] for r in refresh.result().json()["results"]] == ["published"] * 5
+            results = refresh.result().json()["results"]
+            autodl_source = source_id(default_autodl_query())
+            assert [r["status"] for r in results if r["source"] == autodl_source] == [
+                "unconfigured"
+            ]
+            assert [r["status"] for r in results if r["source"] != autodl_source] == [
+                "published"
+            ] * 5
             assert send.call_count == 1 and private_quote.is_set() and delivered.is_set()
             for url in (
                 MATPOOL_MARKET_URL,
