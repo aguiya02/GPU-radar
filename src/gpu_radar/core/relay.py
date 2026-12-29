@@ -47,9 +47,6 @@ RELAY_PROVIDERS = MappingProxyType(
         "gpushare": RelayProvider(
             "恒源云", ("gpushare.com", "www.gpushare.com"), "https://gpushare.com/"
         ),
-        "virtaicloud": RelayProvider(
-            "趋动云", ("virtaicloud.com", "www.virtaicloud.com"), "https://virtaicloud.com/"
-        ),
     }
 )
 

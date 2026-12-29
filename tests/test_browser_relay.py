@@ -19,8 +19,6 @@ def test_browser_relay_manifest_minimal_permissions_and_safety() -> None:
         "https://www.autodl.com/*",
         "https://gpushare.com/*",
         "https://www.gpushare.com/*",
-        "https://virtaicloud.com/*",
-        "https://www.virtaicloud.com/*",
         "http://127.0.0.1:8765/*",
     }
     assert set(manifest["host_permissions"]) == expected_hosts
@@ -66,11 +64,14 @@ const api = sandbox.__GPU_RADAR_RELAY__;
 if (api.matchProviderFromUrl("https://www.autodl.com/market/list")?.provider !== "autodl") {
   throw new Error("autodl not matched");
 }
-if (api.matchProviderFromUrl("https://virtaicloud.com/console")?.provider !== "virtaicloud") {
-  throw new Error("virtaicloud not matched");
+if (api.matchProviderFromUrl("https://gpushare.com/store")?.provider !== "gpushare") {
+  throw new Error("gpushare not matched");
 }
 if (api.matchProviderFromUrl("https://suanjiayun.com/") !== null) {
   throw new Error("suanjiayun graduated to T1 and must not be in T2 relay list");
+}
+if (api.matchProviderFromUrl("https://virtaicloud.com/") !== null) {
+  throw new Error("virtaicloud discontinued and must not be in T2 relay list");
 }
 for (const bad of [
   "http://www.autodl.com/market/list",

@@ -14,8 +14,6 @@
     "https://www.autodl.com/*",
     "https://gpushare.com/*",
     "https://www.gpushare.com/*",
-    "https://virtaicloud.com/*",
-    "https://www.virtaicloud.com/*",
     "http://127.0.0.1:8765/*"
   ],
   "background": {

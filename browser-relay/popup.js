@@ -4,7 +4,6 @@
   const PROVIDER_HOSTS = [
     { provider: "autodl", name: "AutoDL", hosts: ["autodl.com", "www.autodl.com"] },
     { provider: "gpushare", name: "恒源云", hosts: ["gpushare.com", "www.gpushare.com"] },
-    { provider: "virtaicloud", name: "趋动云", hosts: ["virtaicloud.com", "www.virtaicloud.com"] },
   ];
 
   const STATUS_LABELS = {
@@ -127,7 +126,7 @@
         badge.className = "pill pill-muted";
       }
       if (originText) {
-        originText.textContent = "请先在 Chrome 打开并登录 AutoDL / 恒源云 / 趋动云";
+        originText.textContent = "请先在 Chrome 打开并登录 AutoDL / 恒源云";
       }
       if (syncBtn) syncBtn.disabled = true;
     }

@@ -24,12 +24,6 @@
       consoleUrl: "https://gpushare.com/",
       cookieAllowlist: Object.freeze(["gpu_share_token", "xsrf-token"]),
     }),
-    Object.freeze({
-      provider: "virtaicloud",
-      displayName: "趋动云",
-      allowedHosts: Object.freeze(["virtaicloud.com", "www.virtaicloud.com"]),
-      consoleUrl: "https://virtaicloud.com/",
-    }),
   ]);
 
   const ALLOWED_HEADER_NAMES = new Set([
