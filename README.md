@@ -4,7 +4,7 @@
 
 GPU Radar 按**可核验的本次任务预计总花费**（而非宣传“起售价”）横向比较多个云算力平台的实时报价，对每条报价执行独立的**三维证据分级**，记录**时间加权历史价格与近 7 天 P20 好价信号**，并通过**持久化双组并行通知队列**推送愿望单命中提醒——同时内置面向第二阶段安全自动下单（`auto_snipe`）的架构契约与数据模型。
 
-> **当前状态：** **v0.2（第一阶段：只读比价、历史趋势与双组提醒）** 已实现并验证通过。五家平台实时适配器、`Decimal` 精确任务总价排行、SQLite WAL 单写协程、时间加权好价引擎与原生 SVG 阶梯趋势图、愿望单监控及双组并行通知均已可用。第二阶段自动下单内核（`trader/`）与可选浏览器接力扩展（`browser-relay/`）为后续路线图规划项。
+> **当前状态：** **v0.2+（第一阶段增强版：8 平台只读比价、历史好价趋势、双组提醒与 T2 本地一键接力）** 已实现并验证通过。5 家免登录 T1（矩池云 / 智川云 / 智星云 / 仙宫云 / 算家云）+ 1 家官方只读 Key（优云智算）+ 2 家 Chrome 本地一键接力 T2（AutoDL / 恒源云）、`Decimal` 精确任务总价排行、SQLite WAL 单写协程、时间加权好价引擎、明暗双主题极简看板与零构建 MV3 扩展 `browser-relay/` 均已就绪。第二阶段自动下单内核（`trader/`）为后续路线图规划项。
 
 ---
 
@@ -25,7 +25,8 @@ GPU Radar 按**可核验的本次任务预计总花费**（而非宣传“起售
 | :--- | :--- | :--- |
 | **v0.1** | 核心契约（`GPUOffer`、`Intent`、`ProviderHealth`）、`Decimal` 任务总价引擎、三维证据准入、SQLite WAL 单写协程、单飞请求合并调度器、四色健康灯、持久化通知队列、FastAPI + SSE 路由、零构建看板、矩池云与优云智算适配器、桌面弹窗 + 消息模板双通道 | 已实现 |
 | **v0.2** | `price_intervals` 区间落库、时间加权均价与近 7 天 P20 好价引擎、`/api/v1/history` 接口、好价徽章与原生 SVG 阶梯趋势弹窗、智川云 / 智星云 / 仙宫云三家免登录适配器（五平台同榜 + 单源故障隔离） | 已实现 |
-| **v0.2+** | 更多官方只读云平台适配器（如阿里云 ECS、腾讯云 CVM 抢占式报价）、面向需登录态只读市场的可选低频浏览器接力扩展（`browser-relay/`） | 规划中 |
+| **v0.2+** | R2 安全/可靠性加固、极简金融风明暗双主题看板（可收放平台健康条 / 市场脉搏 / 硬件抽屉 / 2–4 报价深度对比坞 / `⌘K` 搜索）、T2 本地一键接力底座（`core/relay.py` + `browser-relay/` Chrome MV3 扩展）、**算家云**免登录 T1 与 **AutoDL / 恒源云** T2 适配器（8 平台同榜） | 已实现 |
+| **v0.2.x** | 更多官方只读云平台适配器（如阿里云 ECS、腾讯云 CVM 抢占式报价） | 规划中 |
 | **v0.3–v0.4（第二阶段）** | `simulate` 独立模拟账本与 `auto_snipe` 安全自动下单内核（`trader/`）：下单前实时复核、`BEGIN IMMEDIATE` 原子预算预占、`UNKNOWN` 态先对账不补单、三账定点数账本及 10 项故障注入测试 | 规划中 |
 
 ---
@@ -85,8 +86,13 @@ flowchart LR
    - 发送前实时复核匹配有效性、愿望单版本、快照版本与过期时间，过期命中自动作废不发。
 
 7. **零构建单页看板（`web/static/`）**
-   - 纯原生 HTML/CSS/JS + SSE 实时刷新，零 `innerHTML`、零外部请求。
-   - 提供实时有货低价榜、未完整估价隔离区、原生 `<details>/<summary>` 默认收起参考区、运行时长快捷切换与筛选、愿望单 CRUD、四色健康灯、好价徽章及原生 SVG 阶梯趋势弹窗（`24h` / `3天` / `7天` / `30天`）。
+   - 纯原生 HTML/CSS/JS + SSE 实时刷新，零 `innerHTML`、零外部请求，支持明暗双主题 GPU 合成丝滑切换（`startViewTransition`）。
+   - 提供可收放 4 列平台健康条、热门卡型市场脉搏、实时有货低价榜、行内硬件详情抽屉、2–4 报价并排深度对比坞、`⌘K` / `/` 快捷搜索、T2 接力管理抽屉、未完整估价隔离区、原生 `<details>/<summary>` 默认收起参考区、愿望单 CRUD、好价徽章及原生 SVG 阶梯趋势弹窗（`24h` / `3天` / `7天` / `30天`）。
+
+8. **T2 本地浏览器一键接力层（`core/relay.py`、`browser-relay/`）**
+   - 面向无个人免登录市场 API 的平台，采用零构建 Chrome MV3 自用扩展（最小权限白名单，仅本机回环 `127.0.0.1:8765` + 已登记平台域名）。
+   - 32 字节本地随机配对口令 + `hmac.compare_digest` 恒定时间校验 + `chrome-extension://` 精确 Origin 放行；凭据仅写入系统 `keyring`（SQLite 仅保存脱敏元数据）。
+   - 强制低频随机抖动（≥ 60s + 0~15s）、遇 `401`/`429`/验证码首次即红灯熔断停扫，并向桌面与微信并行推送 P1 去重续期提醒。
 
 ---
 
@@ -107,7 +113,7 @@ flowchart LR
 
 ---
 
-## 已接入平台（v0.2）
+## 已接入平台（v0.2+ · 共 8 家）
 
 | 平台 | 模块 | 访问方式 | 证据等级 | 鉴权要求 | 说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -115,9 +121,12 @@ flowchart LR
 | **智川云 GpuHome** | `adapters/gpuhome.py` | `PUBLIC` | `S3 × P2` | 无需 | 公开机房与 SKU 列表，含剩余节点数 |
 | **智星云 AI Galaxy** | `adapters/aigalaxy.py` | `PUBLIC` | `S3 × P2` | 无需 | 公开选项、库存与价格接口（按 `ValidCards` 判定） |
 | **仙宫云 Xiangongyun** | `adapters/xiangongyun.py` | `PUBLIC` | `S2 × P2` | 无需 | 公开机器列表（`price_per_hour / 1e8` 与 `max > 0` 判定） |
+| **算家云 SuanJiaYun** | `adapters/suanjiayun.py` | `PUBLIC` | `S3 × P2` | 无需 | 公开物理节点实时库存（`gpuSum - gpuUsed`）与按量时价，过滤离线/无卡机 |
 | **优云智算 CompShare** | `adapters/compshare.py` | `AUTH_READONLY` | `S4 × P3` | 可选 API 密钥对 | 只读 OpenAPI 请求签名，`available_count` 恒为 `null` |
+| **AutoDL** | `adapters/autodl.py` | `AUTH_READONLY` | `S3 × P2` | 可选 T2 本地接力 | 30 分钟动态缓存公共区域列表 + 低频只读市场接口（毫元精算、同机多卡） |
+| **恒源云 GpuShare** | `adapters/gpushare.py` | `AUTH_READONLY` | `S3 × P2` | 可选 T2 本地接力 | 最小 Cookie 白名单同步 `gpu_share_token` + 低频只读市场接口（同机多卡） |
 
-`--live` 模式默认自动启用上述 4 家免登录平台；配置优云智算密钥对与消息通知凭据后自动挂载第 5 家平台与提醒通道。
+`--live` 模式默认自动启用上述 **5 家免登录平台**；配置优云智算密钥对与消息通知凭据后自动挂载第 6 家平台与提醒通道；通过 Chrome 扩展 `browser-relay/` 一键接力后即自动激活 **AutoDL** 与 **恒源云**（未接力时保持灰灯且零外网请求）。
 
 ---
 
@@ -139,7 +148,6 @@ flowchart LR
 - **三账定点数账本**：以 `BEGIN IMMEDIATE` 事务隔离维护*已结算*、*已发生未结算*与*未来预占*三本整数账。
 - **`UNKNOWN` 态保护**：丢回执进入 `UNKNOWN` 态，保留名额与预算，先对账再决定，绝不盲目跨平台补单。
 - **崩溃重启先对账**：重启后先禁止新下单，待全部未决/`UNKNOWN` 订单核清后再放开。
-- **可选浏览器接力层（`browser-relay/`）**：面向无个人开放库存 API 的只读登录态市场，采用自用低频（>= 45–60s + 抖动）本地扩展经本机配对口令推送至 `POST /api/v1/auth/sync` 热写入系统 `keyring`，遇 `401`/`429`/验证码立刻熔断红灯告警。
 
 ---
 
@@ -166,7 +174,7 @@ uv run python -B -m gpu_radar.main --mock
 
 ### 实机只读监控
 
-免登录直连矩池云、智川云、智星云、仙宫云；如 `.env` 已配置优云智算及通知凭据则自动启用（写入 `data/radar.sqlite3`）：
+免登录直连矩池云、智川云、智星云、仙宫云、算家云；如 `.env` 已配置优云智算及通知凭据则自动启用；通过 Chrome 扩展 `browser-relay/` 同步会话后自动启用 AutoDL 与恒源云（写入 `data/radar.sqlite3`）：
 
 ```bash
 uv run python -B -m gpu_radar.main --live
@@ -182,10 +190,10 @@ uv run python -B -m gpu_radar.main --live
 
 | 类别 | 平台 | 接入状态 | 是否需要账号 / API / 登录 | 使用说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **开箱免登录（零配置）** | **矩池云 MatPool**<br>**智川云 GpuHome**<br>**智星云 AI Galaxy**<br>**仙宫云 Xiangongyun** | ✅ 已实现 | **不需要登录，不需要 API Key** | 直接运行 `--live` 即自动启用，全程不携带 Cookie 与 Authorization。 |
-| **官方只读 API Key** | **优云智算 CompShare** | ✅ 已实现 | **需要个人 API 密钥对**（无需浏览器登录） | 在平台控制台「账户中心 → API 密钥」创建 `PublicKey` / `PrivateKey`（注意区别于大模型 API Key），填入 `.env` 即可自动挂载第 5 平台。 |
+| **开箱免登录（零配置）** | **矩池云 MatPool**<br>**智川云 GpuHome**<br>**智星云 AI Galaxy**<br>**仙宫云 Xiangongyun**<br>**算家云 SuanJiaYun** | ✅ 已实现 | **不需要登录，不需要 API Key** | 直接运行 `--live` 即自动启用，全程不携带 Cookie 与 Authorization。 |
+| **官方只读 API Key** | **优云智算 CompShare** | ✅ 已实现 | **需要个人 API 密钥对**（无需浏览器登录） | 在平台控制台「账户中心 → API 密钥」创建 `PublicKey` / `PrivateKey`（注意区别于大模型 API Key），填入 `.env` 即可自动挂载。 |
+| **T2 浏览器一键接力** | **AutoDL**<br>**恒源云 GpuShare** | ✅ 已实现 | **需在 Chrome 正常登录目标平台**（可选） | 在 Chrome 加载已解压扩展 `browser-relay/`，从看板顶栏「T2 接力」复制一次本机配对口令保存；登录目标平台后点扩展「同步到 GPU Radar」写入本机系统钥匙串（≥ 60s 低频只读，遇 `401`/`429`/验证码立刻红灯熔断并推送提醒；未接力时保持灰灯且零外网请求）。 |
 | **官方只读 API Key（规划）** | **阿里云 ECS GPU**<br>**腾讯云 CVM GPU** | 🗓️ 规划中 | **需要最小只读子账号 API Key**（无需浏览器登录） | 仅需创建最小只读 RAM / CAM 子账号密钥（如 `AliyunECSReadOnlyAccess` / `QcloudCVMReadOnlyAccess`），不授予下单或写权限。 |
-| **需登录态（T2 浏览器接力 / 参考区）** | **恒源云**、**丹摩智算**、**AutoDL**、**算家云**、**趋动云** | 🗓️ 规划中 | **无个人免登录市场 API，需用户自行登录** | 规划通过可选本地自用扩展 `browser-relay/`（你在 Chrome 手动登录并通过人机验证后，点一次「同步到 GPU Radar」以低频只读方式经回环 `/api/v1/auth/sync` 写入系统 `keyring`；遇 `401` / 验证码立刻红灯熔断，绝不做绕过）；未接力时作为参考区直达链接。 |
 
 ### 2. 开启桌面弹窗 + 微信通知（可选）
 
@@ -248,7 +256,10 @@ uv run python -B -m gpu_radar.main --live
 | `POST` | `/api/v1/health/probe` | 对已暂停（红灯）数据源执行单次人工探测（仅回环） |
 | `POST` | `/api/v1/refresh` | 触发全部活跃源的合并刷新 |
 | `GET` | `/api/v1/events/stream` | SSE 实时事件流（`snapshot`、`health`、`intent_hit`、`alert`、`heartbeat`、`resync`） |
-| `POST` | `/api/v1/auth/sync` | 预留（`501`）：供可选浏览器接力扩展使用的回环凭据同步端点 |
+| `GET` | `/api/v1/auth/status` | 返回本机钥匙串可用性与已登记 T2 平台脱敏接力状态（不含任何密文） |
+| `POST` | `/api/v1/auth/pairing-token` | 生成、读取或轮换本地 32 字节扩展配对口令（仅本机同源，`Cache-Control: no-store`） |
+| `POST` | `/api/v1/auth/sync` | 供 `browser-relay/` 扩展经 `X-Radar-Relay-Token` 同步 T2 只读会话并热探恢复（仅回环 + 精确扩展源） |
+| `DELETE` | `/api/v1/auth/sync/{provider}` | 撤销指定 T2 平台凭据、失效旧快照并退回灰灯（仅本机同源） |
 
 ---
 
@@ -262,15 +273,16 @@ uv run python -B -m gpu_radar.main --live
 ├── LICENSE                     # Apache License 2.0
 ├── pyproject.toml              # 依赖及 ruff / pyright (strict) / pytest 配置
 ├── uv.lock                     # 锁定依赖版本
+├── browser-relay/              # 零构建 Chrome MV3 本地一键接力扩展（AutoDL / 恒源云）
 ├── src/gpu_radar/
 │   ├── config.py               # 配置加载与 SecretStr 脱敏
 │   ├── main.py                 # 应用装配入口与 CLI（--mock / --live）
-│   ├── adapters/               # base.py 与矩池云、智川云、智星云、仙宫云、优云智算适配器
-│   ├── core/                   # models、money、pricing、evidence、health、history、scheduler
+│   ├── adapters/               # base.py 与 8 家平台适配器（5 免登录 T1 + CompShare + AutoDL + 恒源云）
+│   ├── core/                   # models、money、pricing、evidence、health、history、scheduler、relay
 │   ├── db/                     # schema.sql 与 SQLite WAL 单写协程
 │   ├── notifier/               # base.py、持久化队列、Windows Toast 与消息模板通道
-│   └── web/                    # FastAPI / SSE 路由与零构建静态看板
-└── tests/                      # 离线单元、并发、API、五平台装配与静态契约测试
+│   └── web/                    # FastAPI / SSE 路由与零构建双主题静态看板
+└── tests/                      # 离线单元、并发、API、8 平台装配、T2 接力与静态契约测试
 ```
 
 ---
@@ -280,13 +292,16 @@ uv run python -B -m gpu_radar.main --live
 全部测试均使用临时 SQLite 数据库与 `respx` 离线拦截，无需联网或真实凭据：
 
 ```bash
+node --check src/gpu_radar/web/static/app.js
+node --check browser-relay/background.js
+node --check browser-relay/popup.js
 uv run ruff format --check --no-cache
 uv run ruff check --no-cache
 uv run pyright
 uv run python -B -m pytest -v -W error
 ```
 
-当前基线：**39 files formatted · ruff 0 errors · pyright strict 0 errors · 265 passed**。
+当前基线：**49 files formatted · ruff 0 errors · pyright strict 0 errors · 367 passed**。
 
 ---
 
