@@ -19,18 +19,6 @@ GPU Radar 按**可核验的本次任务预计总花费**（而非宣传“起售
 
 ---
 
-## 实现进度与路线图
-
-| 阶段 / 版本 | 范围 | 状态 |
-| :--- | :--- | :--- |
-| **v0.1** | 核心契约（`GPUOffer`、`Intent`、`ProviderHealth`）、`Decimal` 任务总价引擎、三维证据准入、SQLite WAL 单写协程、单飞请求合并调度器、四色健康灯、持久化通知队列、FastAPI + SSE 路由、零构建看板、矩池云与优云智算适配器、桌面弹窗 + 消息模板双通道 | 已实现 |
-| **v0.2** | `price_intervals` 区间落库、时间加权均价与近 7 天 P20 好价引擎、`/api/v1/history` 接口、好价徽章与原生 SVG 阶梯趋势弹窗、智川云 / 智星云 / 仙宫云三家免登录适配器（五平台同榜 + 单源故障隔离） | 已实现 |
-| **v0.2+** | R2 安全/可靠性加固、极简金融风明暗双主题看板（可收放平台健康条 / 市场脉搏 / 硬件抽屉 / 2–4 报价深度对比坞 / `⌘K` 搜索）、T2 本地一键接力底座（`core/relay.py` + `browser-relay/` Chrome MV3 扩展）、**算家云**免登录 T1 与 **AutoDL / 恒源云** T2 适配器（8 平台同榜） | 已实现 |
-| **v0.2.x** | 更多官方只读云平台适配器（如阿里云 ECS、腾讯云 CVM 抢占式报价） | 规划中 |
-| **v0.3–v0.4（第二阶段）** | `simulate` 独立模拟账本与 `auto_snipe` 安全自动下单内核（`trader/`）：下单前实时复核、`BEGIN IMMEDIATE` 原子预算预占、`UNKNOWN` 态先对账不补单、三账定点数账本及 10 项故障注入测试 | 规划中 |
-
----
-
 ## 系统架构
 
 ```mermaid
@@ -193,7 +181,6 @@ uv run python -B -m gpu_radar.main --live
 | **开箱免登录（零配置）** | **矩池云 MatPool**<br>**智川云 GpuHome**<br>**智星云 AI Galaxy**<br>**仙宫云 Xiangongyun**<br>**算家云 SuanJiaYun** | ✅ 已实现 | **不需要登录，不需要 API Key** | 直接运行 `--live` 即自动启用，全程不携带 Cookie 与 Authorization。 |
 | **官方只读 API Key** | **优云智算 CompShare** | ✅ 已实现 | **需要个人 API 密钥对**（无需浏览器登录） | 在平台控制台「账户中心 → API 密钥」创建 `PublicKey` / `PrivateKey`（注意区别于大模型 API Key），填入 `.env` 即可自动挂载。 |
 | **T2 浏览器一键接力** | **AutoDL**<br>**恒源云 GpuShare** | ✅ 已实现 | **需在 Chrome 正常登录目标平台**（可选） | 在 Chrome 加载已解压扩展 `browser-relay/`，从看板顶栏「T2 接力」复制一次本机配对口令保存；登录目标平台后点扩展「同步到 GPU Radar」写入本机系统钥匙串（≥ 60s 低频只读，遇 `401`/`429`/验证码立刻红灯熔断并推送提醒；未接力时保持灰灯且零外网请求）。 |
-| **官方只读 API Key（规划）** | **阿里云 ECS GPU**<br>**腾讯云 CVM GPU** | 🗓️ 规划中 | **需要最小只读子账号 API Key**（无需浏览器登录） | 仅需创建最小只读 RAM / CAM 子账号密钥（如 `AliyunECSReadOnlyAccess` / `QcloudCVMReadOnlyAccess`），不授予下单或写权限。 |
 
 ### 2. 开启桌面弹窗 + 微信通知（可选）
 
