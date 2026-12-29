@@ -25,17 +25,6 @@
       cookieAllowlist: Object.freeze(["gpu_share_token", "xsrf-token"]),
     }),
     Object.freeze({
-      provider: "suanjiayun",
-      displayName: "算家云",
-      allowedHosts: Object.freeze([
-        "suanjiayun.com",
-        "www.suanjiayun.com",
-        "gpugeek.com",
-        "www.gpugeek.com",
-      ]),
-      consoleUrl: "https://suanjiayun.com/",
-    }),
-    Object.freeze({
       provider: "virtaicloud",
       displayName: "趋动云",
       allowedHosts: Object.freeze(["virtaicloud.com", "www.virtaicloud.com"]),

@@ -493,6 +493,7 @@ body {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
   gap: 12px;
+  align-items: start;
 }
 
 .health-bar-panel,
@@ -514,6 +515,17 @@ body {
   gap: 8px;
 }
 
+.strip-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.health-toggle-btn {
+  flex-shrink: 0;
+}
+
 .strip-title {
   display: inline-flex;
   align-items: center;
@@ -530,8 +542,12 @@ body {
 
 .health-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
+}
+
+.health-grid.collapsed .health-card:nth-child(n + 5) {
+  display: none;
 }
 
 .health-card {
@@ -2482,6 +2498,7 @@ body {
   .sticky-console {
     position: static;
   }
+  .health-grid,
   .market-ticker {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

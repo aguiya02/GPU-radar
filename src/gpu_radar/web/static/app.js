@@ -121,6 +121,8 @@
     providerFilter: "",
     sortKey: "cost",
     sortDir: "asc",
+    healthExpanded: false,
+    healthTotal: 0,
     refExpanded: false,
     lastRefCount: 0,
     knownModels: new Set(),
@@ -860,6 +862,57 @@
     }
   }
 
+  function readSavedHealthExpanded() {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("gpu_radar_health_expanded") === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  const HEALTH_PREVIEW_LIMIT = 4;
+
+  function syncHealthCollapse() {
+    const grid = el("health-grid");
+    const btn = el("health-toggle-btn");
+    const extra = Math.max(0, state.healthTotal - HEALTH_PREVIEW_LIMIT);
+    if (grid) grid.classList.toggle("collapsed", !state.healthExpanded);
+    if (btn) {
+      btn.classList.toggle("hidden", state.healthTotal > 0 && extra === 0);
+      btn.textContent = state.healthExpanded
+        ? "收起 ▴"
+        : extra > 0
+          ? `展开全部 (+${extra}) ▾`
+          : "展开全部 ▾";
+      btn.setAttribute("aria-expanded", state.healthExpanded ? "true" : "false");
+      btn.title = state.healthExpanded ? "收起多余平台健康卡片" : "展开全部平台健康卡片";
+    }
+  }
+
+  function updateHealthSummary(providers) {
+    const pill = el("health-summary-pill");
+    if (!pill) return;
+    if (!providers.length) {
+      pill.textContent = "未注册平台";
+      pill.className = "pill pill-muted num";
+      return;
+    }
+    const counts = { green: 0, yellow: 0, red: 0, gray: 0 };
+    providers.forEach((item) => {
+      const key = item && item.status in counts ? item.status : "gray";
+      counts[key] += 1;
+    });
+    const total = providers.length;
+    const parts = [`${counts.green}/${total} 正常`];
+    if (counts.red > 0) parts.push(`${counts.red} 暂停`);
+    if (counts.yellow > 0) parts.push(`${counts.yellow} 退避`);
+    if (counts.gray > 0) parts.push(`${counts.gray} 待接力`);
+    pill.textContent = parts.join(" · ");
+    pill.className = `pill num ${
+      counts.red > 0 ? "pill-bad" : counts.yellow > 0 ? "pill-warn" : counts.green > 0 ? "pill-ok" : "pill-muted"
+    }`;
+  }
+
   function renderHealth(data) {
     renderNotificationHint(data.notifications);
     const modeBadge = el("mode-badge");
@@ -873,12 +926,25 @@
     if (!grid) return;
     grid.replaceChildren();
     const providers = Array.isArray(data.providers) ? data.providers : [];
+    state.healthTotal = providers.length;
+    updateHealthSummary(providers);
+    syncHealthCollapse();
     if (!providers.length) {
       grid.appendChild(node("div", "empty-inline", "当前未注册任何平台适配器"));
       return;
     }
 
-    providers.forEach((item) => {
+    const severityOrder = { red: 0, yellow: 1, green: 2, gray: 3 };
+    const ordered = providers
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => {
+        const sa = severityOrder[a.item.status] ?? 4;
+        const sb = severityOrder[b.item.status] ?? 4;
+        return sa !== sb ? sa - sb : a.idx - b.idx;
+      })
+      .map((entry) => entry.item);
+
+    ordered.forEach((item) => {
       const meta = STATUS_META[item.status] || STATUS_META.gray;
       const card = node(
         "div",
@@ -3318,6 +3384,8 @@
     }
     list.replaceChildren();
     const providers = data && Array.isArray(data.providers) ? data.providers : [];
+    const countEl = el("relay-provider-count");
+    if (countEl) countEl.textContent = String(providers.length);
     if (!providers.length) {
       list.appendChild(node("div", "empty-inline", "暂无已登记的 T2 平台"));
       return;
@@ -3890,6 +3958,22 @@
       });
     });
 
+    const healthToggleBtn = el("health-toggle-btn");
+    if (healthToggleBtn) {
+      healthToggleBtn.addEventListener("click", () => {
+        state.healthExpanded = !state.healthExpanded;
+        try {
+          if (typeof localStorage !== "undefined") {
+            localStorage.setItem("gpu_radar_health_expanded", state.healthExpanded ? "1" : "0");
+          }
+        } catch {
+          // Ignore storage quota errors
+        }
+        syncHealthCollapse();
+        syncStickySidebarOffset();
+      });
+    }
+
     const relayOpenBtn = el("relay-open-btn");
     if (relayOpenBtn) relayOpenBtn.addEventListener("click", openRelayDrawer);
     const relayCloseBtn = el("relay-close-btn");
@@ -3946,6 +4030,8 @@
 
   document.addEventListener("DOMContentLoaded", async () => {
     applyTheme(readSavedTheme(), false);
+    state.healthExpanded = readSavedHealthExpanded();
+    syncHealthCollapse();
     syncDurationSlider(state.runtimeMinutes);
     bindEvents();
     syncStickySidebarOffset();

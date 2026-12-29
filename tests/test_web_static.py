@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261227b" in html
+    assert "?v=20261229b" in html
 
     node = shutil.which("node")
     if not node:
@@ -487,9 +487,13 @@ def test_v03_dashboard_theme_ticker_drawer_compare_and_cmd_palette() -> None:
 
     # Visual & engineering contracts: dual theme tokens, tabular-nums, new interactive IDs
     assert '[data-theme="dark"]' in css
+    assert ".health-grid.collapsed .health-card:nth-child(n + 5)" in css
     assert "tabular-nums" in css
     for element_id in (
         "theme-toggle-btn",
+        "health-toggle-btn",
+        "health-summary-pill",
+        "relay-provider-count",
         "cmd-trigger-btn",
         "cmd-modal",
         "cmd-input",
@@ -587,7 +591,8 @@ class FakeElement {
 const ids = [
   "mode-badge", "sse-badge", "sse-text", "last-updated", "refresh-btn", "refresh-btn-label",
   "theme-toggle-btn", "theme-icon-sun", "theme-icon-moon", "cmd-trigger-btn",
-  "toast-bar", "health-grid", "market-ticker", "runtime-input", "runtime-slider",
+  "toast-bar", "health-grid", "health-toggle-btn", "health-summary-pill",
+  "market-ticker", "runtime-input", "runtime-slider",
   "runtime-slider-readout", "gpu-filter", "gpu-model-list", "gpu-quick-chips",
   "active-filters", "count-filter", "max-cost-filter", "section-filter",
   "apply-filter-btn", "reset-filter-btn", "kpi-live", "kpi-good-deals", "kpi-lowest",
@@ -775,7 +780,27 @@ function collectText(root, out = []) {
   if (docEl.getAttribute("data-theme") !== "dark") throw new Error("Theme did not toggle dark");
   if (storage.get("gpu_radar_theme") !== "dark") throw new Error("Theme not saved");
 
-  // 2. Red health card exposes manual probe button calling /api/v1/health/probe
+  // 2. Health panel defaults collapsed with summary pill & toggles cleanly
+  if (!elements["health-grid"].classList.contains("collapsed")) {
+    throw new Error("Health grid should default to collapsed");
+  }
+  if (!elements["health-summary-pill"].textContent.includes("0/1 正常")) {
+    throw new Error(
+      "Health summary pill unexpected: " + elements["health-summary-pill"].textContent
+    );
+  }
+  elements["health-toggle-btn"].dispatch("click");
+  if (elements["health-grid"].classList.contains("collapsed")) {
+    throw new Error("Health grid did not expand on toggle click");
+  }
+  if (elements["health-toggle-btn"].getAttribute("aria-expanded") !== "true") {
+    throw new Error("Health toggle aria-expanded not updated");
+  }
+  if (storage.get("gpu_radar_health_expanded") !== "1") {
+    throw new Error("Health expanded preference not persisted");
+  }
+
+  // 2b. Red health card exposes manual probe button calling /api/v1/health/probe
   const probeBtns = findNodes(
     elements["health-grid"],
     (n) => n.tagName === "BUTTON" && n.textContent === "人工探测"
@@ -934,7 +959,8 @@ class FakeElement {
 
 const ids = [
   "mode-badge", "sse-badge", "sse-text", "last-updated", "refresh-btn", "refresh-btn-label",
-  "toast-bar", "health-grid", "market-ticker", "runtime-input", "runtime-slider",
+  "toast-bar", "health-grid", "health-toggle-btn", "health-summary-pill",
+  "market-ticker", "runtime-input", "runtime-slider",
   "runtime-slider-readout", "gpu-filter", "gpu-model-list", "gpu-quick-chips",
   "active-filters", "count-filter", "max-cost-filter", "section-filter",
   "apply-filter-btn", "reset-filter-btn", "kpi-live", "kpi-good-deals", "kpi-lowest",
@@ -1442,7 +1468,8 @@ const ids = [
   "relay-open-btn", "relay-nav-badge", "relay-modal", "relay-close-btn", "relay-keyring-warn",
   "relay-token-fetch-btn", "relay-token-copy-btn", "relay-token-rotate-btn",
   "relay-token-value", "relay-refresh-btn", "relay-provider-list",
-  "toast-bar", "health-grid", "market-ticker", "runtime-input", "runtime-slider",
+  "toast-bar", "health-grid", "health-toggle-btn", "health-summary-pill",
+  "market-ticker", "runtime-input", "runtime-slider",
   "runtime-slider-readout", "gpu-filter", "gpu-model-list", "gpu-quick-chips",
   "active-filters", "count-filter", "max-cost-filter", "section-filter",
   "apply-filter-btn", "reset-filter-btn", "kpi-live", "kpi-good-deals", "kpi-lowest",
