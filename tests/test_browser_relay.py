@@ -97,6 +97,19 @@ const cookies = api.filterProviderCookies(
 if (cookies.length !== 1 || cookies[0].name !== "sid" || cookies[0].domain !== "www.autodl.com") {
   throw new Error("Cookie filtering failed: " + JSON.stringify(cookies));
 }
+const gpushareSpec = api.matchProviderFromUrl("https://gpushare.com/store");
+const gpushareCookies = api.filterProviderCookies(
+  [
+    { name: "gpu_share_token", value: "jwt_ok", domain: ".gpushare.com", path: "/" },
+    { name: "user_info", value: "huge_pii_blob", domain: "gpushare.com", path: "/" },
+    { name: "_ga", value: "track", domain: ".gpushare.com", path: "/" },
+  ],
+  gpushareSpec.allowedHosts,
+  gpushareSpec.cookieAllowlist
+);
+if (gpushareCookies.length !== 1 || gpushareCookies[0].name !== "gpu_share_token") {
+  throw new Error("gpushare cookie allowlist failed: " + JSON.stringify(gpushareCookies));
+}
 
 // 3. Header & SPA storage allowlist checks
 const spaHeaders = api.extractSpaAuthHeadersFromStorage([

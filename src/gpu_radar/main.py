@@ -33,7 +33,18 @@ from gpu_radar.adapters.compshare import (
     default_compshare_query,
 )
 from gpu_radar.adapters.gpuhome import GPUHOME_PROVIDER, GpuhomeAdapter, default_gpuhome_query
+from gpu_radar.adapters.gpushare import (
+    GPUSHARE_MACHINE_LIST_URL,
+    GPUSHARE_PROVIDER,
+    GpushareAdapter,
+    default_gpushare_query,
+)
 from gpu_radar.adapters.matpool import MATPOOL_PROVIDER, MatPoolAdapter, default_matpool_query
+from gpu_radar.adapters.suanjiayun import (
+    SUANJIAYUN_PROVIDER,
+    SuanjiayunAdapter,
+    default_suanjiayun_query,
+)
 from gpu_radar.adapters.xiangongyun import (
     XIANGONGYUN_PROVIDER,
     XiangongyunAdapter,
@@ -85,6 +96,7 @@ _PRIVATE_ENDPOINTS = frozenset(
     _endpoint(httpx.URL(url))
     for url in (
         COMPSHARE_API_URL,
+        GPUSHARE_MACHINE_LIST_URL,
         WECHAT_CREDENTIAL_URL,
         WECHAT_TEMPLATE_SEND_URL,
         AUTODL_MACHINE_LIST_URL,
@@ -440,6 +452,8 @@ class Runtime:
                 XIANGONGYUN_PROVIDER: "仙宫云",
                 COMPSHARE_PROVIDER: "优云智算",
                 AUTODL_PROVIDER: "AutoDL",
+                SUANJIAYUN_PROVIDER: "算家云",
+                GPUSHARE_PROVIDER: "恒源云",
             }.get(offer.provider, offer.provider)
             label = f"{platform}/{offer.region}/{offer.gpu_model_norm}".replace("，", " ")
             cost = Decimal(units).scaleb(-6)
@@ -634,9 +648,10 @@ def create_live_app(
     clock: Clock = utcnow,
     relay_store: RelaySecretStore | None = None,
 ) -> FastAPI:
-    """Query MatPool, GpuHome, AI Galaxy and Xiangongyun without login.
+    """Query MatPool, GpuHome, AI Galaxy, Xiangongyun and Suanjiayun (算家云) without login.
 
-    Enable CompShare and notifications when configured, and AutoDL after local relay.
+    Enable CompShare and alerts when configured, and AutoDL and Gpushare (恒源云)
+    after local relay.
     """
     return _build_app(settings or Settings.from_env(), clock, live=True, relay_store=relay_store)
 
@@ -707,6 +722,7 @@ def _build_app(
                     client, clock=clock, deep_link=AIGALAXY_CONSOLE_URL
                 )
                 sources[default_xiangongyun_query()] = XiangongyunAdapter(client, clock=clock)
+                sources[default_suanjiayun_query()] = SuanjiayunAdapter(client, clock=clock)
                 alias = config.compshare_account_alias
                 compshare = CompShareConfig.from_settings(config, account_id=alias)
                 if compshare:
@@ -716,6 +732,11 @@ def _build_app(
                 sources[default_autodl_query()] = AutoDLAdapter(
                     client,
                     lambda alias: relay_manager.get_credentials(AUTODL_PROVIDER, alias),
+                    clock=clock,
+                )
+                sources[default_gpushare_query()] = GpushareAdapter(
+                    client,
+                    lambda alias: relay_manager.get_credentials(GPUSHARE_PROVIDER, alias),
                     clock=clock,
                 )
                 wechat = WeChatSandboxConfig.from_settings(config)
@@ -796,8 +817,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     mode.add_argument(
         "--live",
         action="store_true",
-        help="Query MatPool, GpuHome, AI Galaxy and Xiangongyun without login, "
-        "plus CompShare and alerts when configured, and AutoDL after local relay",
+        help="Query MatPool, GpuHome, AI Galaxy, Xiangongyun and Suanjiayun (算家云) "
+        "without login. Enable CompShare and alerts when configured. "
+        "Use local relay for AutoDL and Gpushare (恒源云).",
     )
     args = parser.parse_args(argv)
     app = create_live_app() if args.live else create_mock_app()

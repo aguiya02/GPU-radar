@@ -11,6 +11,7 @@
     autodl: "AutoDL",
     gpushare: "恒源云",
     suanjiayun: "算家云",
+    suanjiayun_gpu: "算家云",
     virtaicloud: "趋动云",
     gpuhome: "智川云",
     gpuhome_gpu: "智川云",

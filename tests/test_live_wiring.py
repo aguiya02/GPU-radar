@@ -40,7 +40,20 @@ from gpu_radar.adapters.gpuhome import (
     GPUHOME_PRODUCTS_URL,
     GpuhomeAdapter,
 )
+from gpu_radar.adapters.gpushare import (
+    GPUSHARE_CONSOLE_URL,
+    GPUSHARE_MACHINE_LIST_URL,
+    GPUSHARE_PROVIDER,
+    GpushareAdapter,
+    default_gpushare_query,
+)
 from gpu_radar.adapters.matpool import MATPOOL_MARKET_URL, MatPoolAdapter
+from gpu_radar.adapters.suanjiayun import (
+    SUANJIAYUN_AREAS_URL,
+    SUANJIAYUN_CONSOLE_URL,
+    SUANJIAYUN_REALTIME_URL,
+    SuanjiayunAdapter,
+)
 from gpu_radar.adapters.xiangongyun import (
     XIANGONGYUN_CONSOLE_URL,
     XIANGONGYUN_LIST_URL,
@@ -65,6 +78,20 @@ MARKET = """<script type="application/ld+json">
 "offers":{"price":"2.19","priceCurrency":"CNY","availability":"https://schema.org/InStock"}
 }}]}</script>"""
 KEYS = ("WECHAT_APP_ID", "WECHAT_APP_SECRET", "WECHAT_OPENID", "WECHAT_TEMPLATE_ID")
+AUTH_HEADERS = {
+    "Cookie": "sid=fixture",
+    "Authorization": "Bearer fixture",
+    "X-Token": "fixture",
+    "X-Auth-Token": "fixture",
+    "Token": "fixture",
+}
+PUBLIC_PRODUCTS = {
+    "matpool_gpu",
+    "gpuhome_gpu",
+    "aigalaxy_gpu",
+    "xiangongyun_gpu",
+    "suanjiayun_gpu",
+}
 
 DATACENTERS = {"code": 0, "data": [{"data_center_id": 28, "data_center_name": "江苏A站"}]}
 
@@ -96,10 +123,54 @@ def mock_public_posts(
     payloads = public_payloads(galaxy_model, xiangong_model)
 
     def public_post(request: httpx.Request) -> httpx.Response:
-        assert "cookie" not in request.headers and "authorization" not in request.headers
+        assert all(name not in request.headers for name in AUTH_HEADERS)
         return httpx.Response(200, json=payloads[str(request.url)])
 
     return {url: router.post(url).mock(side_effect=public_post) for url in payloads}
+
+
+def mock_suanjiayun(
+    router: respx.MockRouter, model: str = "RTX 3090"
+) -> tuple[respx.Route, respx.Route]:
+    area = {"id": "area1", "name": "华北"}
+    catalog = [dict(area, con_deviceTypes=[{"id": "gpu1"}])]
+    node: dict[str, object] = {
+        "nodeId": "node1",
+        "name": "offline",
+        "area": area,
+        "gpuType": {"id": "gpu1", "name": model, "parameter": []},
+        "amountPrice": 3.5,
+        "gpuSum": 1,
+        "gpuUsed": 0,
+        "versionType": 0,
+    }
+
+    def areas(request: httpx.Request) -> httpx.Response:
+        assert all(name not in request.headers for name in AUTH_HEADERS)
+        # The second catalog is empty and should never trigger a realTime call.
+        return httpx.Response(200, json=catalog if request.url.params["versionType"] == "0" else [])
+
+    def realtime(request: httpx.Request) -> httpx.Response:
+        assert all(name not in request.headers for name in AUTH_HEADERS)
+        return httpx.Response(200, json=[node])
+
+    return (
+        router.get(SUANJIAYUN_AREAS_URL).mock(side_effect=areas),
+        router.get(SUANJIAYUN_REALTIME_URL).mock(side_effect=realtime),
+    )
+
+
+def gpushare_payload() -> dict[str, object]:
+    machine = {
+        "machineId": "offline-share",
+        "regionName": "华北",
+        "gpuNum": 1,
+        "gpuUsed": 0,
+        "isOnline": True,
+        "baseInfo": {"gpuName": "RTX 5090"},
+        "skuList": [{"skuName": "payg", "price": "2.50"}],
+    }
+    return {"status": 0, "msg": "success", "data": {"total": 1, "list": [machine]}}
 
 
 def test_aigalaxy_exact_public_hosts() -> None:
@@ -163,6 +234,7 @@ async def test_live_market_and_notifications(tmp_path: Path, key_count: int, des
         centers = router.get(GPUHOME_DATACENTERS_URL).mock(side_effect=public_market)
         skus = router.get(GPUHOME_PRODUCTS_URL).mock(side_effect=public_market)
         posts = mock_public_posts(router, "A100", "RTX 4090")
+        areas, realtime = mock_suanjiayun(router)
         if key_count == 4:
             router.get(WECHAT_CREDENTIAL_URL).respond(
                 200, json={"access_token": "offline", "expires_in": 7200}
@@ -181,13 +253,15 @@ async def test_live_market_and_notifications(tmp_path: Path, key_count: int, des
             health = (await session.get("health")).json()
             assert health["mock"] is False
             assert {p["product"]: p["status"] for p in health["providers"]} == {
-                "matpool_gpu": "green",
-                "gpuhome_gpu": "green",
-                "aigalaxy_gpu": "green",
-                "xiangongyun_gpu": "green",
+                **dict.fromkeys(PUBLIC_PRODUCTS, "green"),
                 "autodl": "gray",
+                "gpushare": "gray",
             }
             assert centers.call_count == skus.call_count == 1
+            assert areas.call_count == 2 and realtime.call_count == 1
+            assert [
+                c.request.url.params["versionType"] for c in cast(Sequence[Call], areas.calls)
+            ] == ["0", "1"]
             assert all(route.call_count == 1 for route in posts.values())
             rows = (await session.get("offers")).json()["live"]
             assert [row["provider"] for row in rows] == [
@@ -195,8 +269,17 @@ async def test_live_market_and_notifications(tmp_path: Path, key_count: int, des
                 "aigalaxy",
                 "gpuhome",
                 "xiangongyun",
+                "suanjiayun",
             ]
-            mat, galaxy, home, xiangong = rows
+            mat, galaxy, home, xiangong, suan = rows
+            assert suan["deep_link"] == SUANJIAYUN_CONSOLE_URL
+            assert suan["gpu_model_norm"] == "RTX 3090" and suan["available_count"] == 1
+            assert (suan["access_mode"], suan["stock_level"], suan["price_level"]) == (
+                "PUBLIC",
+                "S3",
+                "P2",
+            )
+            assert Decimal(suan["effective_task_cost"]) == Decimal("7.00")
             assert galaxy["deep_link"] == AIGALAXY_CONSOLE_URL
             assert galaxy["stock_level"] == "S3" and galaxy["available_count"] == 3
             assert xiangong["deep_link"] == XIANGONGYUN_CONSOLE_URL
@@ -247,6 +330,7 @@ async def test_live_market_and_notifications(tmp_path: Path, key_count: int, des
                     ("RTX 5090", "智川云/江苏A站", GPUHOME_MARKET_URL),
                     ("A100", "智星云/华东", AIGALAXY_CONSOLE_URL),
                     ("RTX 4090", "仙宫云/北京", XIANGONGYUN_CONSOLE_URL),
+                    ("RTX 3090", "算家云/华北", SUANJIAYUN_CONSOLE_URL),
                 )
                 for model, location, url in cases:
                     response = await session.post(
@@ -259,8 +343,8 @@ async def test_live_market_and_notifications(tmp_path: Path, key_count: int, des
                     payload = json.loads(messages[-1])
                     assert payload["data"]["gpu"]["value"] == f"{location}/{model} × 1"
                     assert payload["url"] == url
-                assert len(messages) == 4
-            assert toast.await_count == (4 if desktop and key_count == 4 else 0)
+                assert len(messages) == 5
+            assert toast.await_count == (5 if desktop and key_count == 4 else 0)
         assert shared.is_closed
 
 
@@ -306,32 +390,54 @@ def autodl_payload() -> dict[str, object]:
 async def test_live_autodl_relay_sync_offers_circuit_break_and_revoke(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, reason: str
 ) -> None:
+    await exercise_live_relay(tmp_path, caplog, reason, AUTODL_PROVIDER)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["auth", "captcha"])
+async def test_live_gpushare_relay_sync_offers_circuit_break_and_revoke(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, reason: str
+) -> None:
+    await exercise_live_relay(tmp_path, caplog, reason, GPUSHARE_PROVIDER)
+
+
+async def exercise_live_relay(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, reason: str, provider: str
+) -> None:
     now = NOW
     caplog.set_level(logging.DEBUG)
     store = MemorySecretStore()
     settings = Settings(data_dir=tmp_path, credentials={k: SecretStr("offline") for k in KEYS})
     app = create_live_app(settings, clock=lambda: now, relay_store=store)
-    source = source_id(default_autodl_query())
-    cookie_value = "offline-autodl-cookie-marker"
+    autodl = provider == AUTODL_PROVIDER
+    other = GPUSHARE_PROVIDER if autodl else AUTODL_PROVIDER
+    source = source_id(default_autodl_query() if autodl else default_gpushare_query())
+    label = "AutoDL" if autodl else "恒源云"
+    console = AUTODL_MARKET_URL if autodl else GPUSHARE_CONSOLE_URL
+    origin = "https://www.autodl.com" if autodl else "https://gpushare.com"
+    cookie_name = "sid" if autodl else "gpu_share_token"
+    domain = "www.autodl.com" if autodl else ".gpushare.com"
+    cookie_value = f"offline-{provider}-cookie-marker"
     sync_path = "auth/sync"
 
     async def check_status(
         client: httpx.AsyncClient, status: str, health: str, failure: str | None = None
     ) -> None:
         providers = (await client.get("auth/status")).json()["providers"]
-        (item,) = [p for p in providers if p["provider"] == AUTODL_PROVIDER]
+        (item,) = [p for p in providers if p["provider"] == provider]
         assert item["adapter_mounted"] and item["account_alias"] == DEFAULT_ALIAS
         assert item["configured"] is (status != "unconfigured")
         assert item["status"] == status and item["health_status"] == health
         assert item["min_interval_seconds"] == 60 and item["last_error_reason"] == failure
         assert item["cookie_count"] == int(status != "unconfigured")
         states = {p["product"]: p for p in (await client.get("health")).json()["providers"]}
-        assert states["autodl"]["status"] == health
+        assert states[other]["status"] == "gray" and states[other]["auth_status"] == "unconfigured"
+        assert states[provider]["status"] == health
         assert (
-            states["autodl"]["auth_status"]
+            states[provider]["auth_status"]
             == {"gray": "unconfigured", "green": "valid", "red": "invalid"}[health]
         )
-        for name in ("matpool_gpu", "gpuhome_gpu", "aigalaxy_gpu", "xiangongyun_gpu"):
+        for name in PUBLIC_PRODUCTS:
             assert states[name]["status"] == "green"
 
     with (
@@ -344,10 +450,14 @@ async def test_live_autodl_relay_sync_offers_circuit_break_and_revoke(
             router.get(MATPOOL_MARKET_URL).respond(200, text=MARKET),
             router.get(GPUHOME_DATACENTERS_URL).respond(200, json=DATACENTERS),
             router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 298)),
-            router.get(AUTODL_REGION_LIST_URL).respond(200, json=AUTODL_REGIONS),
             *mock_public_posts(router, "A100", "RTX 4090").values(),
+            *mock_suanjiayun(router),
         ]
-        autodl = router.post(AUTODL_MACHINE_LIST_URL).respond(200, json=autodl_payload())
+        if autodl:
+            public.append(router.get(AUTODL_REGION_LIST_URL).respond(200, json=AUTODL_REGIONS))
+            market = router.post(AUTODL_MACHINE_LIST_URL).respond(200, json=autodl_payload())
+        else:
+            market = router.get(GPUSHARE_MACHINE_LIST_URL).respond(200, json=gpushare_payload())
         router.get(WECHAT_CREDENTIAL_URL).respond(200, json={"access_token": "offline"})
         wechat = router.post(WECHAT_TEMPLATE_SEND_URL).respond(200, json={"errcode": 0})
         async with (
@@ -359,8 +469,12 @@ async def test_live_autodl_relay_sync_offers_circuit_break_and_revoke(
             runtime: Runtime = app.state.runtime
             assert runtime.queue and runtime.relay.manager.store is store
             await check_status(client, "unconfigured", "gray")
-            assert len((await client.get("offers")).json()["live"]) == 4
-            assert not autodl.called
+            assert len((await client.get("offers")).json()["live"]) == 5
+            assert not market.called
+            assert not any(
+                call.request.url.host in {"api.gpushare.com", "www.autodl.com", "autodl.com"}
+                for call in cast(Sequence[Call], router.calls)
+            )
             pairing = (await client.post("auth/pairing-token", json={"rotate": False})).json()
             async with asyncio.timeout(1):
                 synced = await client.post(
@@ -371,27 +485,28 @@ async def test_live_autodl_relay_sync_offers_circuit_break_and_revoke(
                         "X-Radar-Relay-Token": pairing["token"],
                     },
                     json={
-                        "provider": "autodl",
-                        "source_origin": "https://www.autodl.com",
-                        "cookies": [
-                            {"name": "sid", "domain": "www.autodl.com", "value": cookie_value}
-                        ],
+                        "provider": provider,
+                        "source_origin": origin,
+                        "cookies": [{"name": cookie_name, "domain": domain, "value": cookie_value}],
                     },
                 )
             assert synced.status_code == 200 and synced.json()["status"] == "active"
-            assert synced.json()["probe_status"] == "published" and autodl.call_count == 1
+            assert synced.json()["probe_status"] == "published" and market.call_count == 1
             await check_status(client, "active", "green")
             ranked = (await client.get("offers?runtime_minutes=120")).json()["live"]
             assert [(r["provider"], Decimal(r["effective_task_cost"])) for r in ranked] == [
                 ("matpool", Decimal("4.38")),
-                ("autodl", Decimal("5.00")),
+                (provider, Decimal("5.00")),
                 ("aigalaxy", Decimal("5.50")),
                 ("gpuhome", Decimal("5.96")),
                 ("xiangongyun", Decimal("6.20")),
+                ("suanjiayun", Decimal("7.00")),
             ]
             row = ranked[1]
+            assert row["region"] == ("西北B区" if autodl else "华北")
+            assert (row["stock_level"], row["price_level"]) == ("S3", "P2")
             assert row["gpu_model_norm"] == "RTX 5090" and row["access_mode"] == "AUTH_READONLY"
-            assert row["source"] == source and row["deep_link"] == AUTODL_MARKET_URL
+            assert row["source"] == source and row["deep_link"] == console
             assert (
                 await client.post(
                     "intents",
@@ -401,24 +516,26 @@ async def test_live_autodl_relay_sync_offers_circuit_break_and_revoke(
             await runtime.queue.drain()
             assert toast.await_count == wechat.call_count == 1
             assert toast.await_args is not None
-            assert toast.await_args.args[0].body.startswith("AutoDL/西北B区/RTX 5090")
+            assert toast.await_args.args[0].body.startswith(f"{label}/{row['region']}/RTX 5090")
+            template = json.loads(cast(Sequence[Call], wechat.calls)[0].request.content)
+            assert template["data"]["gpu"]["value"].startswith(label + "/")
 
             now += timedelta(seconds=30)
             results = (await client.post("refresh")).json()["results"]
             (cooling,) = [r for r in results if r["source"] == source]
-            assert cooling["status"] == "cooldown" and autodl.call_count == 1
+            assert cooling["status"] == "cooldown" and market.call_count == 1
             now = datetime.fromisoformat(cooling["retry_at"])
             assert 60 <= (now - NOW).total_seconds() <= 75
             if reason == "auth":
-                autodl.respond(401, text="Unauthorized")
+                market.respond(401, text="Unauthorized")
             else:
-                autodl.respond(200, text="<html><body>请完成滑块验证 captcha</body></html>")
+                market.respond(200, text="<html><body>请完成滑块验证 captcha</body></html>")
             results = (await client.post("refresh")).json()["results"]
             assert [r["status"] for r in results if r["source"] == source] == ["circuit_open"]
             await check_status(client, "circuit_open", "red", reason)
             assert not (await runtime.db.snapshot(source))[1]
             board = (await client.get("offers")).json()
-            assert len(board["live"]) == 4 and board["reference"][0]["source"] == source
+            assert len(board["live"]) == 5 and board["reference"][0]["source"] == source
             assert board["reference"][0]["availability"] == "unknown"
             await runtime.queue.drain()
             jobs = await runtime.db.read(
@@ -430,35 +547,38 @@ async def test_live_autodl_relay_sync_offers_circuit_break_and_revoke(
                 assert job["priority"] == "P1" and job["status"] == "sent"
                 msg = json.loads(job["message"])
                 assert msg["title"] == "GPU Radar 登录态熔断提醒"
-                assert "AutoDL" in msg["body"] and msg["deep_link"] == AUTODL_MARKET_URL
+                assert label in msg["body"] and msg["deep_link"] == console
             now += timedelta(minutes=5)
             await client.post("refresh")
             await runtime.queue.drain()
             assert toast.await_count == wechat.call_count == 2
-            assert (await client.delete(sync_path + "/autodl")).json()["revoked"]
-            assert runtime.relay.manager.get_credentials(AUTODL_PROVIDER) is None
+            assert (await client.delete(sync_path + "/" + provider)).json()["revoked"]
+            assert runtime.relay.manager.get_credentials(provider) is None
             assert not await runtime.db.relay_sessions()
             assert not (await runtime.db.snapshot(source))[1]
             await client.post("refresh")
             await check_status(client, "unconfigured", "gray")
-            assert autodl.call_count == 2
-            for call in cast(Sequence[Call], autodl.calls):
-                assert call.request.headers["cookie"] == "sid=" + cookie_value
-                assert call.request.headers["appversion"] == AUTODL_DEFAULT_APP_VERSION
-                assert json.loads(call.request.content)["charge_type"] == "payg"
+            assert market.call_count == 2
+            for call in cast(Sequence[Call], market.calls):
+                assert call.request.headers["cookie"] == f"{cookie_name}={cookie_value}"
+                if autodl:
+                    assert call.request.headers["appversion"] == AUTODL_DEFAULT_APP_VERSION
+                    assert json.loads(call.request.content)["charge_type"] == "payg"
+                else:
+                    assert call.request.method == "GET"
+                    assert call.request.headers["authorization"] == "Bearer " + cookie_value
             for route in public:
                 assert route.called
                 for call in cast(Sequence[Call], route.calls):
-                    assert "cookie" not in call.request.headers
-                    assert "authorization" not in call.request.headers
+                    assert all(name not in call.request.headers for name in AUTH_HEADERS)
             stream = await client.get("events/stream?after=0&once=true")
             for value in (cookie_value, pairing["token"]):
                 assert value not in synced.text + stream.text + caplog.text
 
 
 @pytest.mark.asyncio
-async def test_live_autodl_restores_standby_and_scopes_private_endpoints(tmp_path: Path) -> None:
-    # Simulate upgrading a T2-A installation with a session but no mounted adapter.
+async def test_live_restores_both_relays_and_scopes_private_endpoints(tmp_path: Path) -> None:
+    # Simulate upgrading a T2-A installation with sessions but no mounted adapters.
     store = MemorySecretStore()
     settings = Settings(data_dir=tmp_path)
     previous = create_app(settings, clock=lambda: NOW, relay_store=store)
@@ -479,6 +599,22 @@ async def test_live_autodl_restores_standby_and_scopes_private_endpoints(tmp_pat
             },
         )
         assert sync.json()["status"] == "synced_standby"
+        sync = await client.post(
+            "auth/sync",
+            headers={"X-Radar-Relay-Token": token},
+            json={
+                "provider": GPUSHARE_PROVIDER,
+                "source_origin": "https://gpushare.com",
+                "cookies": [
+                    {
+                        "name": "gpu_share_token",
+                        "domain": ".gpushare.com",
+                        "value": "restored-share",
+                    }
+                ],
+            },
+        )
+        assert sync.json()["status"] == "synced_standby"
 
     with (
         respx.mock(assert_all_mocked=True, assert_all_called=True) as router,
@@ -490,7 +626,9 @@ async def test_live_autodl_restores_standby_and_scopes_private_endpoints(tmp_pat
         router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 298))
         router.get(AUTODL_REGION_LIST_URL).respond(200, json=AUTODL_REGIONS)
         mock_public_posts(router, "A100", "RTX 4090")
+        mock_suanjiayun(router)
         machine = router.post(AUTODL_MACHINE_LIST_URL).respond(200, json=autodl_payload())
+        share = router.get(GPUSHARE_MACHINE_LIST_URL).respond(200, json=gpushare_payload())
         app = create_live_app(settings, clock=lambda: NOW, relay_store=store)
         async with app.router.lifespan_context(app):
             manager.assert_called_once_with(store)
@@ -499,14 +637,16 @@ async def test_live_autodl_restores_standby_and_scopes_private_endpoints(tmp_pat
             assert (
                 cast(Sequence[Call], machine.calls)[0].request.headers["cookie"] == "sid=restored"
             )
-            assert (await runtime.db.relay_sessions())[0]["status"] == "active"
+            assert share.call_count == 1
+            share_headers = cast(Sequence[Call], share.calls)[0].request.headers
+            assert share_headers["authorization"] == "Bearer restored-share"
+            assert share_headers["cookie"] == "gpu_share_token=restored-share"
+            assert {r["provider"]: r["status"] for r in await runtime.db.relay_sessions()} == {
+                AUTODL_PROVIDER: "active",
+                GPUSHARE_PROVIDER: "active",
+            }
             shared: httpx.AsyncClient = adapter.call_args.args[0]
             # Exercise the live client's actual hook with synthetic headers, entirely offline.
-            headers = {
-                "Cookie": "sid=fixture",
-                "Authorization": "Bearer fixture",
-                "X-Token": "fixture",
-            }
             for url, allowed in (
                 ("https://autodl.com/api/v1/user/machine/list", True),
                 (AUTODL_MACHINE_LIST_URL + "/other", False),
@@ -515,8 +655,22 @@ async def test_live_autodl_restores_standby_and_scopes_private_endpoints(tmp_pat
                 ("http://autodl.com/api/v1/user/machine/list", False),
             ):
                 router.post(url).respond(204)
-                sent = (await shared.post(url, headers=headers)).request.headers
-                for name, value in headers.items():
+                sent = (await shared.post(url, headers=AUTH_HEADERS)).request.headers
+                for name, value in AUTH_HEADERS.items():
+                    assert sent.get(name) == (value if allowed else None)
+
+            for url, allowed in (
+                (GPUSHARE_MACHINE_LIST_URL, True),
+                ("https://api.gpushare.com/app/api/other", False),
+                ("https://gpushare.com/store", False),
+                ("https://api.gpushare.com.example.org/app/api/market/machine/list", False),
+                ("http://api.gpushare.com/app/api/market/machine/list", False),
+                (SUANJIAYUN_REALTIME_URL, False),
+                (SUANJIAYUN_AREAS_URL, False),
+            ):
+                router.get(url).respond(204)
+                sent = (await shared.get(url, headers=AUTH_HEADERS)).request.headers
+                for name, value in AUTH_HEADERS.items():
                     assert sent.get(name) == (value if allowed else None)
 
 
@@ -631,6 +785,7 @@ async def test_compshare_rotation_and_account_isolation(tmp_path: Path) -> None:
         router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 150))
         router.get(MATPOOL_MARKET_URL).respond(200, text=MARKET)
         mock_public_posts(router, "A30", "A30")
+        mock_suanjiayun(router, "A30")
         comp = router.post(COMPSHARE_API_URL).mock(side_effect=dispatch_compshare)
         app = create_live_app(settings("acct-a", 1), clock=lambda: now)
         async with app.router.lifespan_context(app):
@@ -685,8 +840,10 @@ async def test_compshare_rotation_and_account_isolation(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_status", [502, 429])
-@pytest.mark.parametrize("failed", ["matpool", "gpuhome", "aigalaxy", "xiangongyun", "compshare"])
-async def test_five_market_wiring_and_failure_isolation(
+@pytest.mark.parametrize(
+    "failed", ["matpool", "gpuhome", "aigalaxy", "xiangongyun", "suanjiayun", "compshare"]
+)
+async def test_six_market_wiring_and_failure_isolation(
     tmp_path: Path, failed: str, failure_status: int
 ) -> None:
     settings = Settings(
@@ -709,16 +866,20 @@ async def test_five_market_wiring_and_failure_isolation(
         patch("gpu_radar.main.GpuhomeAdapter", wraps=GpuhomeAdapter) as home,
         patch("gpu_radar.main.AigalaxyAdapter", wraps=AigalaxyAdapter) as galaxy,
         patch("gpu_radar.main.XiangongyunAdapter", wraps=XiangongyunAdapter) as xiangong,
+        patch("gpu_radar.main.SuanjiayunAdapter", wraps=SuanjiayunAdapter) as suan,
+        patch("gpu_radar.main.GpushareAdapter", wraps=GpushareAdapter) as gpushare,
         patch("gpu_radar.main.CompShareAdapter", wraps=CompShareAdapter) as comp,
         patch("gpu_radar.main.is_desktop_toast_supported", return_value=False),
     ):
         router.get(GPUHOME_DATACENTERS_URL).respond(200, json=DATACENTERS)
         posts = mock_public_posts(router, "A30", "A30")
+        _, realtime = mock_suanjiayun(router, "A30")
         routes = {
             "matpool": router.get(MATPOOL_MARKET_URL).respond(200, text=MARKET),
             "gpuhome": router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 150)),
             "aigalaxy": posts[AIGALAXY_SELECTOR_URL],
             "xiangongyun": posts[XIANGONGYUN_LIST_URL],
+            "suanjiayun": realtime,
             "compshare": router.post(COMPSHARE_API_URL).mock(side_effect=dispatch_compshare),
         }
         router.get(WECHAT_CREDENTIAL_URL).respond(200, json={"access_token": "fake"})
@@ -730,7 +891,7 @@ async def test_five_market_wiring_and_failure_isolation(
             ) as client,
         ):
             shared: httpx.AsyncClient = mat.call_args.args[0]
-            for adapter in (home, galaxy, xiangong, comp):
+            for adapter in (home, galaxy, xiangong, suan, comp, gpushare):
                 assert adapter.call_args.args[0] is shared
             assert not shared.is_closed
             rows = (await client.get("offers")).json()["live"]
@@ -741,6 +902,7 @@ async def test_five_market_wiring_and_failure_isolation(
                 ("matpool", Decimal("4.38")),
                 ("aigalaxy", Decimal("5.50")),
                 ("xiangongyun", Decimal("6.20")),
+                ("suanjiayun", Decimal("7.00")),
             ]
             assert "仅计实例和系统盘" in rows[0]["disk_note"]
             assert (
@@ -793,7 +955,7 @@ async def test_public_redirects_and_refresh_keep_private_sessions(tmp_path: Path
     fake_receipt = {"access_token": "offline-token"}
 
     async def public(request: httpx.Request) -> httpx.Response:
-        assert "cookie" not in request.headers and "authorization" not in request.headers
+        assert all(name not in request.headers for name in AUTH_HEADERS)
         url = str(request.url)
         counts[url] = counts.get(url, 0) + 1
         if counts[url] == 1:
@@ -833,6 +995,9 @@ async def test_public_redirects_and_refresh_keep_private_sessions(tmp_path: Path
 
     async def ambient_headers(request: httpx.Request) -> None:
         # Simulate a client-level credential added after the adapters built their requests.
+        if request.url.host == "suanjiayun.com":
+            request.headers.update(AUTH_HEADERS)
+            return
         request.headers["Authorization"] = "Bearer offline"
         if str(request.url) in counts:
             request.headers["Cookie"] = "ambient=sample"
@@ -844,6 +1009,7 @@ async def test_public_redirects_and_refresh_keep_private_sessions(tmp_path: Path
     ):
         for url in (MATPOOL_MARKET_URL, GPUHOME_DATACENTERS_URL, GPUHOME_PRODUCTS_URL):
             router.get(url).mock(side_effect=public)
+        areas, realtime = mock_suanjiayun(router, "A30")
         for url in (
             AIGALAXY_OPTIONS_URL,
             AIGALAXY_SELECTOR_URL,
@@ -861,8 +1027,9 @@ async def test_public_redirects_and_refresh_keep_private_sessions(tmp_path: Path
             ) as session,
         ):
             shared: httpx.AsyncClient = mat.call_args.args[0]
-            assert len((await session.get("offers")).json()["live"]) == 5
+            assert len((await session.get("offers")).json()["live"]) == 6
             assert len(counts) == 7 and set(counts.values()) == {2}
+            assert areas.call_count == 2 and realtime.call_count == 1
             shared.event_hooks["request"].insert(0, ambient_headers)
             async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
                 refresh = tasks.create_task(session.post("refresh"))
@@ -872,14 +1039,11 @@ async def test_public_redirects_and_refresh_keep_private_sessions(tmp_path: Path
                 )
                 assert response.status_code == 201
             results = refresh.result().json()["results"]
-            autodl_source = source_id(default_autodl_query())
-            assert [r["status"] for r in results if r["source"] == autodl_source] == [
-                "unconfigured"
-            ]
-            assert [r["status"] for r in results if r["source"] != autodl_source] == [
-                "published"
-            ] * 5
+            relays = {source_id(default_autodl_query()), source_id(default_gpushare_query())}
+            assert {r["source"] for r in results if r["status"] == "unconfigured"} == relays
+            assert [r["status"] for r in results if r["source"] not in relays] == ["published"] * 6
             assert send.call_count == 1 and private_quote.is_set() and delivered.is_set()
+            assert areas.call_count == 2 and realtime.call_count == 2
             for url in (
                 MATPOOL_MARKET_URL,
                 GPUHOME_PRODUCTS_URL,

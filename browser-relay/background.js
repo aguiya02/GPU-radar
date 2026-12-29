@@ -22,6 +22,7 @@
       displayName: "恒源云",
       allowedHosts: Object.freeze(["gpushare.com", "www.gpushare.com"]),
       consoleUrl: "https://gpushare.com/",
+      cookieAllowlist: Object.freeze(["gpu_share_token", "xsrf-token"]),
     }),
     Object.freeze({
       provider: "suanjiayun",
@@ -96,6 +97,7 @@
           allowedHosts: spec.allowedHosts,
           consoleUrl: spec.consoleUrl,
           rawAuthorization: Boolean(spec.rawAuthorization),
+          cookieAllowlist: spec.cookieAllowlist || null,
           sourceOrigin: `https://${host}`,
           host,
         };
@@ -104,9 +106,13 @@
     return null;
   }
 
-  function filterProviderCookies(rawCookies, allowedHosts) {
+  function filterProviderCookies(rawCookies, allowedHosts, allowedCookieNames = null) {
     if (!Array.isArray(rawCookies) || !Array.isArray(allowedHosts)) return [];
     const allowed = new Set(allowedHosts.map((h) => String(h).toLowerCase()));
+    const allowNames =
+      Array.isArray(allowedCookieNames) && allowedCookieNames.length > 0
+        ? new Set(allowedCookieNames.map((n) => String(n).toLowerCase()))
+        : null;
     const result = [];
     const seen = new Set();
     for (const item of rawCookies) {
@@ -116,6 +122,9 @@
       const domain = normalizeDomain(item.domain);
       const path = typeof item.path === "string" && item.path.startsWith("/") ? item.path : "/";
       if (!name || name.length > 128 || /[;=\r\n]/.test(name) || !isPrintableAscii(name)) {
+        continue;
+      }
+      if (allowNames && !allowNames.has(name.toLowerCase())) {
         continue;
       }
       if (!value || value.length > MAX_VALUE_LEN || /[\r\n]/.test(value) || !isPrintableAscii(value)) {
@@ -230,7 +239,11 @@
     } catch (err) {
       return { ok: false, status: 0, error: err.message };
     }
-    const safeCookies = filterProviderCookies(cookies || [], spec.allowedHosts);
+    const safeCookies = filterProviderCookies(
+      cookies || [],
+      spec.allowedHosts,
+      spec.cookieAllowlist || null
+    );
     const safeHeaders = sanitizeAuthHeaders(headers || {});
     if (safeCookies.length === 0 && Object.keys(safeHeaders).length === 0) {
       return {
@@ -369,7 +382,7 @@
     }
     return {
       chromeCookieCount: apiCookies.length,
-      cookies: filterProviderCookies(all, matched.allowedHosts),
+      cookies: filterProviderCookies(all, matched.allowedHosts, matched.cookieAllowlist || null),
     };
   }
 
