@@ -37,7 +37,7 @@ XIANGONGYUN_PROVIDER: Final[str] = "xiangongyun"
 XIANGONGYUN_PRODUCT: Final[str] = "xiangongyun_gpu"
 XIANGONGYUN_ENDPOINT: Final[str] = "/api/machine/list"
 XIANGONGYUN_LIST_URL: Final[str] = "https://api.xiangongyun.com/api/machine/list"
-XIANGONGYUN_CONSOLE_URL: Final[str] = "https://www.xiangongyun.com/"
+XIANGONGYUN_CONSOLE_URL: Final[str] = "https://www.xiangongyun.com/deploy"
 XIANGONGYUN_DEFAULT_TTL_SECONDS: Final[int] = 180
 XIANGONGYUN_DISK_NOTE: Final[str] = "含默认系统盘/数据盘与基础网络，扩容盘与付费镜像另计"
 

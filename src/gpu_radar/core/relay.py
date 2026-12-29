@@ -45,7 +45,7 @@ RELAY_PROVIDERS = MappingProxyType(
             "AutoDL", ("autodl.com", "www.autodl.com"), "https://www.autodl.com/market/list"
         ),
         "gpushare": RelayProvider(
-            "恒源云", ("gpushare.com", "www.gpushare.com"), "https://gpushare.com/"
+            "恒源云", ("gpushare.com", "www.gpushare.com"), "https://gpushare.com/store"
         ),
     }
 )

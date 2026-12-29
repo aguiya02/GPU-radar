@@ -110,7 +110,20 @@ _HOSTS = frozenset(
         "www.virtaicloud.com",
     }
 )
-_PUBLIC_PATHS = frozenset({"", "/", "/host-market/gpu", "/market", "/market/list", "/cvm"})
+_PUBLIC_PATHS = frozenset(
+    {
+        "",
+        "/",
+        "/host-market/gpu",
+        "/market",
+        "/market/list",
+        "/store",
+        "/deploy",
+        "/container/",
+        "/light-gpu/resources/create",
+        "/cvm",
+    }
+)
 
 
 def validate_deep_link(url: str) -> str:

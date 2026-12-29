@@ -21,7 +21,7 @@
       provider: "gpushare",
       displayName: "恒源云",
       allowedHosts: Object.freeze(["gpushare.com", "www.gpushare.com"]),
-      consoleUrl: "https://gpushare.com/",
+      consoleUrl: "https://gpushare.com/store",
       cookieAllowlist: Object.freeze(["gpu_share_token", "xsrf-token"]),
     }),
   ]);

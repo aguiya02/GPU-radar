@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261229f" in html
+    assert "?v=20261229g" in html
 
     node = shutil.which("node")
     if not node:
@@ -1538,7 +1538,7 @@ let relayStatus = {
     },
     {
       provider: "gpushare", display_name: "恒源云", account_alias: "relay-default",
-      console_url: "https://gpushare.com/",
+      console_url: "https://gpushare.com/store",
       allowed_hosts: ["gpushare.com", "www.gpushare.com"],
       adapter_mounted: false, configured: false, status: "unconfigured", health_status: "gray",
       synced_at: null, cookie_count: 0, header_names: [],
