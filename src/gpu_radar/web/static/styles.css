@@ -1,5 +1,6 @@
 :root,
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f4f4f2;
   --surface: #ffffff;
   --surface-subtle: #fafaf9;
@@ -60,6 +61,7 @@
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0b0d11;
   --surface: #11141a;
   --surface-subtle: #161a22;
@@ -128,7 +130,21 @@ body {
   font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", system-ui, -apple-system, sans-serif;
   font-size: 16px;
   line-height: 1.5;
-  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+
+/* Suppress per-element non-composited transitions during theme swap to prevent repaint jank */
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+  animation: none !important;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 160ms;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .num {
@@ -1197,7 +1213,6 @@ body {
 
 .offer-row {
   cursor: pointer;
-  transition: background-color var(--dur) var(--ease);
 }
 
 .offer-row:hover {
@@ -1698,36 +1713,6 @@ body {
 }
 
 /* Toast Bar */
-.toast-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.toast {
-  padding: 8px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  font-size: 12.5px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.toast-hit {
-  background: var(--green-bg);
-  border-color: var(--green-border);
-  color: var(--green);
-}
-
-.toast-err {
-  background: var(--red-bg);
-  border-color: var(--red-border);
-  color: var(--red);
-}
-
 /* Sidebar: Intent Form & List */
 .intent-form {
   display: flex;

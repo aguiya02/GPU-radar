@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261229b" in html
+    assert "?v=20261229f" in html
 
     node = shutil.which("node")
     if not node:
@@ -487,6 +487,9 @@ def test_v03_dashboard_theme_ticker_drawer_compare_and_cmd_palette() -> None:
 
     # Visual & engineering contracts: dual theme tokens, tabular-nums, new interactive IDs
     assert '[data-theme="dark"]' in css
+    assert "html.theme-switching" in css
+    assert "::view-transition-old(root)" in css
+    assert "startViewTransition" in js
     assert ".health-grid.collapsed .health-card:nth-child(n + 5)" in css
     assert "tabular-nums" in css
     for element_id in (

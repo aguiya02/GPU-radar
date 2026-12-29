@@ -472,18 +472,17 @@
     const bar = el("toast-bar");
     if (!bar) return;
     const toast = node("div", `toast ${kind === "hit" ? "toast-hit" : kind === "err" ? "toast-err" : ""}`);
+    toast.title = text;
     toast.appendChild(node("span", "", text));
-    const closeBtn = node("button", "btn btn-ghost btn-xs", "关闭");
+    const closeBtn = node("button", "toast-close", "×");
     closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "关闭提示");
     closeBtn.addEventListener("click", () => toast.remove());
     toast.appendChild(closeBtn);
-    bar.prepend(toast);
-    while (bar.children.length > 4) {
-      bar.lastElementChild.remove();
-    }
+    bar.replaceChildren(toast);
     window.setTimeout(() => {
       if (toast.isConnected) toast.remove();
-    }, 8000);
+    }, 6000);
   }
 
   /* -------- Theme Management (Light / Dark + SVG Sync) -------- */
@@ -535,6 +534,45 @@
     }
     if (state.trend.open && state.trend.renderedData) {
       renderTrendSvg(state.trend.renderedData);
+    }
+  }
+
+  function toggleThemeSmooth() {
+    const next = state.theme === "dark" ? "light" : "dark";
+    const docEl = document.documentElement;
+    const prefersReduced =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const releaseGuard = () => {
+      if (docEl && docEl.classList) docEl.classList.remove("theme-switching");
+    };
+
+    if (docEl && docEl.classList) docEl.classList.add("theme-switching");
+
+    if (!prefersReduced && typeof document.startViewTransition === "function") {
+      try {
+        const vt = document.startViewTransition(() => {
+          applyTheme(next, true);
+        });
+        if (vt && vt.finished && typeof vt.finished.finally === "function") {
+          vt.finished.finally(releaseGuard);
+        } else {
+          releaseGuard();
+        }
+        return;
+      } catch {
+        // Fall through to synchronous atomic swap
+      }
+    }
+
+    applyTheme(next, true);
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(releaseGuard);
+      });
+    } else {
+      releaseGuard();
     }
   }
 
@@ -3805,9 +3843,7 @@
 
     const themeBtn = el("theme-toggle-btn");
     if (themeBtn) {
-      themeBtn.addEventListener("click", () => {
-        applyTheme(state.theme === "dark" ? "light" : "dark", true);
-      });
+      themeBtn.addEventListener("click", toggleThemeSmooth);
     }
 
     const cmdBtn = el("cmd-trigger-btn");
