@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261230h" in html
+    assert "?v=20261230j" in html
 
     node = shutil.which("node")
     if not node:
@@ -603,8 +603,9 @@ const ids = [
   "kpi-unranked", "kpi-reference", "kpi-intents", "live-count-badge", "live-subtitle",
   "live-tbody", "unranked-section", "unranked-count-badge", "unranked-tbody",
   "ref-section", "ref-count-badge", "ref-toggle-btn", "ref-body-wrap", "ref-tbody",
-  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu", "intent-count",
-  "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
+  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu-combobox", "intent-gpu",
+  "intent-gpu-toggle", "intent-gpu-dropdown", "intent-count", "intent-runtime",
+  "intent-budget", "intent-vram", "intent-error", "intent-list",
   "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
   "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
   "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-close-btn", "cmd-results",
@@ -1016,8 +1017,9 @@ const ids = [
   "kpi-unranked", "kpi-reference", "kpi-intents", "live-count-badge", "live-subtitle",
   "live-tbody", "unranked-section", "unranked-count-badge", "unranked-tbody",
   "ref-section", "ref-count-badge", "ref-toggle-btn", "ref-body-wrap", "ref-tbody",
-  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu", "intent-count",
-  "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
+  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu-combobox", "intent-gpu",
+  "intent-gpu-toggle", "intent-gpu-dropdown", "intent-count", "intent-runtime",
+  "intent-budget", "intent-vram", "intent-error", "intent-list",
   "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
   "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
   "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-close-btn", "cmd-results",
@@ -1525,8 +1527,9 @@ const ids = [
   "kpi-unranked", "kpi-reference", "kpi-intents", "live-count-badge", "live-subtitle",
   "live-tbody", "unranked-section", "unranked-count-badge", "unranked-tbody",
   "ref-section", "ref-count-badge", "ref-toggle-btn", "ref-body-wrap", "ref-tbody",
-  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu", "intent-count",
-  "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
+  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu-combobox", "intent-gpu",
+  "intent-gpu-toggle", "intent-gpu-dropdown", "intent-count", "intent-runtime",
+  "intent-budget", "intent-vram", "intent-error", "intent-list",
   "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
   "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
   "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-close-btn", "cmd-results",
@@ -1843,14 +1846,16 @@ const ids = [
   "relay-token-fetch-btn", "relay-token-copy-btn", "relay-token-rotate-btn",
   "relay-token-value", "relay-refresh-btn", "relay-provider-list", "relay-provider-count",
   "health-grid", "health-toggle-btn", "health-summary-pill", "market-ticker",
-  "runtime-input", "runtime-slider", "runtime-slider-readout", "gpu-filter",
-  "gpu-model-list", "gpu-quick-chips", "active-filters", "count-filter", "max-cost-filter",
+  "runtime-input", "runtime-slider", "runtime-slider-readout", "gpu-combobox", "gpu-filter",
+  "gpu-dropdown-toggle", "gpu-dropdown", "gpu-model-list", "gpu-quick-chips",
+  "active-filters", "count-filter", "max-cost-filter",
   "section-filter", "apply-filter-btn", "reset-filter-btn", "kpi-live", "kpi-good-deals",
   "kpi-lowest", "kpi-unranked", "kpi-reference", "kpi-intents", "live-count-badge",
   "live-subtitle", "live-tbody", "unranked-section", "unranked-count-badge", "unranked-tbody",
   "ref-section", "ref-count-badge", "ref-toggle-btn", "ref-body-wrap", "ref-tbody",
-  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu", "intent-count",
-  "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
+  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu-combobox", "intent-gpu",
+  "intent-gpu-toggle", "intent-gpu-dropdown", "intent-count", "intent-runtime",
+  "intent-budget", "intent-vram", "intent-error", "intent-list",
   "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
   "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
   "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-close-btn", "cmd-results",
@@ -2045,6 +2050,46 @@ function collectText(root, out = []) {
     throw new Error("P1-09 toast missing on invalid filter: " + toastText);
   }
   elements["count-filter"].value = "";
+
+  // Custom GPU combobox: click/toggle opens & closes cleanly, caret toggles is-open
+  elements["gpu-dropdown"].classList.add("hidden");
+  elements["gpu-dropdown-toggle"].dispatch("click");
+  if (
+    elements["gpu-dropdown"].classList.contains("hidden") ||
+    !elements["gpu-combobox"].classList.contains("is-open")
+  ) {
+    throw new Error("GPU dropdown toggle did not open menu");
+  }
+  elements["gpu-dropdown-toggle"].dispatch("click");
+  if (
+    !elements["gpu-dropdown"].classList.contains("hidden") ||
+    elements["gpu-combobox"].classList.contains("is-open")
+  ) {
+    throw new Error("Second click on GPU dropdown toggle did not close menu");
+  }
+  elements["gpu-filter"].dispatch("click");
+  if (elements["gpu-dropdown"].classList.contains("hidden")) {
+    throw new Error("Click on GPU input did not open menu");
+  }
+  elements["gpu-filter"].dispatch("click");
+  if (!elements["gpu-dropdown"].classList.contains("hidden")) {
+    throw new Error("Second click on GPU input did not close menu");
+  }
+  elements["intent-gpu-dropdown"].classList.add("hidden");
+  elements["intent-gpu-toggle"].dispatch("click");
+  if (
+    elements["intent-gpu-dropdown"].classList.contains("hidden") ||
+    !elements["intent-gpu-combobox"].classList.contains("is-open")
+  ) {
+    throw new Error("Intent GPU dropdown toggle did not open menu");
+  }
+  elements["intent-gpu-toggle"].dispatch("click");
+  if (
+    !elements["intent-gpu-dropdown"].classList.contains("hidden") ||
+    elements["intent-gpu-combobox"].classList.contains("is-open")
+  ) {
+    throw new Error("Second click on intent GPU toggle did not close menu");
+  }
 
   // P1-03 + P1-05: relay drawer shows retry cleanup for revoke_pending & red alert for active+red
   elements["relay-open-btn"].dispatch("click");

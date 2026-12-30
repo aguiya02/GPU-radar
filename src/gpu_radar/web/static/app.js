@@ -167,6 +167,7 @@
     cmdOpen: false,
     cmdIndex: -1,
     cmdItems: [],
+    gpuComboboxes: [],
     eventSource: null,
     refreshTimer: null,
     sliderTimer: null,
@@ -699,15 +700,209 @@
 
   function updateDatalist() {
     const list = el("gpu-model-list");
-    if (!list) return;
-    list.replaceChildren();
-    Array.from(state.knownModels)
-      .sort((a, b) => a.localeCompare(b))
-      .forEach((model) => {
-        const option = document.createElement("option");
-        option.value = model;
-        list.appendChild(option);
+    if (list) {
+      list.replaceChildren();
+      Array.from(state.knownModels)
+        .sort((a, b) => a.localeCompare(b))
+        .forEach((model) => {
+          const option = document.createElement("option");
+          option.value = model;
+          list.appendChild(option);
+        });
+    }
+    state.gpuComboboxes.forEach((cb) => {
+      if (cb.isOpen()) cb.refresh();
+    });
+  }
+
+  function closeAllGpuComboboxes(except = null) {
+    state.gpuComboboxes.forEach((cb) => {
+      if (cb !== except && cb.isOpen()) cb.close();
+    });
+  }
+
+  function createGpuCombobox(config) {
+    const box = el(config.boxId);
+    const input = el(config.inputId);
+    const toggle = el(config.toggleId);
+    const menu = el(config.menuId);
+    if (!input || !menu) return null;
+
+    let open = false;
+    let activeIdx = -1;
+    let items = [];
+
+    const syncActive = () => {
+      if (!menu.children) return;
+      Array.from(menu.children).forEach((child, idx) => {
+        if (child.classList && typeof child.classList.toggle === "function") {
+          child.classList.toggle("active", idx === activeIdx);
+        }
+        if (idx === activeIdx && typeof child.scrollIntoView === "function") {
+          child.scrollIntoView({ block: "nearest" });
+        }
       });
+    };
+
+    const currentSelected = () => String(config.getSelected ? config.getSelected() : input.value || "").trim();
+
+    const render = (filterText = "") => {
+      menu.replaceChildren();
+      const rawQ = String(filterText || "").trim();
+      const q = rawQ.toLowerCase();
+      const selectedVal = currentSelected();
+      const allModels = Array.from(state.knownModels).sort((a, b) => a.localeCompare(b));
+      const filterByQuery = Boolean(q && (!selectedVal || q !== selectedVal.toLowerCase()));
+      const matched = filterByQuery
+        ? allModels.filter((m) => m.toLowerCase().includes(q))
+        : allModels;
+
+      items = [];
+      if (config.includeAll && !filterByQuery) {
+        items.push({
+          value: "",
+          label: "全部卡型",
+          sub: !selectedVal ? "当前已选" : "清空筛选",
+          selected: !selectedVal,
+        });
+      }
+      matched.forEach((model) => {
+        const isSelected = Boolean(selectedVal && selectedVal.toLowerCase() === model.toLowerCase());
+        items.push({
+          value: model,
+          label: model,
+          sub: isSelected ? (config.toggleUnselect ? "已选 · 再点取消" : "当前已选") : "",
+          selected: isSelected,
+        });
+      });
+
+      if (activeIdx >= items.length) activeIdx = -1;
+      if (!items.length) {
+        menu.appendChild(node("div", "empty-inline", "未匹配到该卡型"));
+        return;
+      }
+
+      let selectedBtn = null;
+      items.forEach((item, idx) => {
+        const classes = ["combobox-option"];
+        if (item.selected) classes.push("selected");
+        if (idx === activeIdx) classes.push("active");
+        const btn = node("button", classes.join(" "));
+        btn.type = "button";
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", item.selected ? "true" : "false");
+        btn.appendChild(node("span", item.value ? "num" : "", item.label));
+        if (item.sub) btn.appendChild(node("span", "combobox-option-sub", item.sub));
+        btn.addEventListener("mouseenter", () => {
+          if (activeIdx !== -1) {
+            activeIdx = -1;
+            syncActive();
+          }
+        });
+        btn.addEventListener("mousedown", (ev) => {
+          if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+        });
+        btn.addEventListener("click", (ev) => {
+          if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+          const nextVal = config.toggleUnselect && item.value && item.selected ? "" : item.value;
+          input.value = nextVal;
+          api.close();
+          if (typeof config.onSelect === "function") config.onSelect(nextVal);
+        });
+        if (item.selected && !selectedBtn) selectedBtn = btn;
+        menu.appendChild(btn);
+      });
+      if (selectedBtn && typeof selectedBtn.scrollIntoView === "function") {
+        selectedBtn.scrollIntoView({ block: "nearest" });
+      }
+    };
+
+    const api = {
+      isOpen: () => open,
+      refresh: () => render(input.value || ""),
+      open: (filterText) => {
+        closeAllGpuComboboxes(api);
+        open = true;
+        activeIdx = -1;
+        render(filterText !== undefined ? filterText : input.value || "");
+        menu.classList.remove("hidden");
+        if (box && box.classList) box.classList.add("is-open");
+        input.setAttribute("aria-expanded", "true");
+        if (toggle) toggle.setAttribute("aria-expanded", "true");
+      },
+      close: () => {
+        open = false;
+        activeIdx = -1;
+        menu.classList.add("hidden");
+        if (box && box.classList) box.classList.remove("is-open");
+        input.setAttribute("aria-expanded", "false");
+        if (toggle) toggle.setAttribute("aria-expanded", "false");
+      },
+      toggle: () => {
+        if (open) api.close();
+        else api.open();
+      },
+      containsTarget: (target) =>
+        Boolean(box && typeof box.contains === "function" && target && box.contains(target)),
+    };
+
+    input.addEventListener("click", (ev) => {
+      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      api.toggle();
+    });
+    input.addEventListener("input", () => {
+      api.open(input.value);
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (!open) api.open(input.value);
+        if (items.length) {
+          activeIdx = activeIdx < 0 ? 0 : (activeIdx + 1) % items.length;
+          syncActive();
+        }
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (!open) api.open(input.value);
+        if (items.length) {
+          activeIdx = activeIdx <= 0 ? items.length - 1 : activeIdx - 1;
+          syncActive();
+        }
+      } else if (ev.key === "Enter") {
+        if (open && activeIdx >= 0) {
+          ev.preventDefault();
+          const chosen = items[activeIdx];
+          if (chosen) {
+            const nextVal =
+              config.toggleUnselect && chosen.value && chosen.selected ? "" : chosen.value;
+            input.value = nextVal;
+            api.close();
+            if (typeof config.onSelect === "function") config.onSelect(nextVal);
+          }
+          return;
+        }
+        api.close();
+        if (typeof config.onEnter === "function") {
+          ev.preventDefault();
+          config.onEnter();
+        }
+      } else if (ev.key === "Escape" && open) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        api.close();
+      }
+    });
+
+    if (toggle) {
+      toggle.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        api.toggle();
+        if (open && typeof input.focus === "function") input.focus();
+      });
+    }
+
+    state.gpuComboboxes.push(api);
+    return api;
   }
 
   function renderQuickModelChips() {
@@ -4236,12 +4431,38 @@
       syncRefCollapse();
     });
 
-    ["runtime-input", "gpu-filter", "count-filter", "max-cost-filter"].forEach((id) => {
+    ["runtime-input", "count-filter", "max-cost-filter"].forEach((id) => {
       el(id).addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") {
           ev.preventDefault();
           applyFilters();
         }
+      });
+    });
+
+    createGpuCombobox({
+      boxId: "gpu-combobox",
+      inputId: "gpu-filter",
+      toggleId: "gpu-dropdown-toggle",
+      menuId: "gpu-dropdown",
+      includeAll: true,
+      toggleUnselect: true,
+      getSelected: () => state.gpuModel,
+      onSelect: () => applyFilters(),
+      onEnter: () => applyFilters(),
+    });
+    createGpuCombobox({
+      boxId: "intent-gpu-combobox",
+      inputId: "intent-gpu",
+      toggleId: "intent-gpu-toggle",
+      menuId: "intent-gpu-dropdown",
+      includeAll: false,
+      toggleUnselect: false,
+    });
+    document.addEventListener("click", (ev) => {
+      const target = ev && ev.target;
+      state.gpuComboboxes.forEach((cb) => {
+        if (cb.isOpen() && !cb.containsTarget(target)) cb.close();
       });
     });
 
@@ -4327,6 +4548,7 @@
       }
       if (ev.key === "Escape") {
         if (state.cmdOpen) closeCmdPalette();
+        else if (state.gpuComboboxes.some((cb) => cb.isOpen())) closeAllGpuComboboxes();
         else if (state.relay.open) closeRelayDrawer();
         else if (state.compareOpen) closeCompareDrawer();
         else if (state.trend.open) closeTrend();

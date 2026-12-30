@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GPU Radar · 算力比价终端</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261230h">
+  <link rel="stylesheet" href="/static/styles.css?v=20261230j">
 </head>
 <body>
   <div class="app-shell">
@@ -136,7 +136,15 @@
 
         <div class="control-block">
           <label class="control-label" for="gpu-filter">卡型（精确匹配）</label>
-          <input id="gpu-filter" type="text" list="gpu-model-list" placeholder="全部卡型，如 RTX 4090" class="input">
+          <div id="gpu-combobox" class="combobox">
+            <input id="gpu-filter" type="text" placeholder="全部卡型，如 RTX 4090" class="input combobox-input" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="gpu-dropdown" aria-autocomplete="list">
+            <button id="gpu-dropdown-toggle" type="button" class="combobox-toggle" aria-label="展开或收起卡型列表" aria-expanded="false" title="展开 / 收起卡型列表">
+              <svg class="combobox-caret" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+                <polygon points="2,4 10,4 6,9"></polygon>
+              </svg>
+            </button>
+            <div id="gpu-dropdown" class="combobox-menu hidden" role="listbox" aria-label="可选卡型列表"></div>
+          </div>
           <datalist id="gpu-model-list"></datalist>
         </div>
 
@@ -314,7 +322,15 @@
             <div class="form-row">
               <div class="field">
                 <label for="intent-gpu">目标卡型 *</label>
-                <input id="intent-gpu" name="gpu_model_norm" type="text" maxlength="96" list="gpu-model-list" required placeholder="如 RTX 4090 或 A100" class="input">
+                <div id="intent-gpu-combobox" class="combobox">
+                  <input id="intent-gpu" name="gpu_model_norm" type="text" maxlength="96" required placeholder="如 RTX 4090 或 A100" class="input combobox-input" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="intent-gpu-dropdown" aria-autocomplete="list">
+                  <button id="intent-gpu-toggle" type="button" class="combobox-toggle" aria-label="展开或收起目标卡型列表" aria-expanded="false" title="展开 / 收起目标卡型列表">
+                    <svg class="combobox-caret" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+                      <polygon points="2,4 10,4 6,9"></polygon>
+                    </svg>
+                  </button>
+                  <div id="intent-gpu-dropdown" class="combobox-menu hidden" role="listbox" aria-label="可选目标卡型列表"></div>
+                </div>
               </div>
               <div class="field field-sm">
                 <label for="intent-count">卡数 *</label>
@@ -525,6 +541,6 @@
 
   <div id="toast-bar" class="toast-bar" role="status" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="/static/app.js?v=20261230h" defer></script>
+  <script src="/static/app.js?v=20261230j" defer></script>
 </body>
 </html>
