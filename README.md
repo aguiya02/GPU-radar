@@ -1,4 +1,4 @@
-# GPU Radar
+# GPU-Radar
 
 **本地优先的纯只读多云 GPU 算力比价与余量监控雷达。**
 
