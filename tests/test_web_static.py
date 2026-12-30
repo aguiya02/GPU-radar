@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261229g" in html
+    assert "?v=20261230f" in html
 
     node = shutil.which("node")
     if not node:
@@ -500,6 +500,7 @@ def test_v03_dashboard_theme_ticker_drawer_compare_and_cmd_palette() -> None:
         "cmd-trigger-btn",
         "cmd-modal",
         "cmd-input",
+        "cmd-close-btn",
         "cmd-results",
         "market-ticker",
         "runtime-slider",
@@ -606,7 +607,7 @@ const ids = [
   "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
   "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
   "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
-  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-results",
+  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-close-btn", "cmd-results",
   "trend-modal", "trend-title", "trend-subtitle", "trend-windows", "trend-close-btn",
   "trend-summary", "trend-reasons", "trend-hover-readout", "trend-svg", "trend-note",
   "trend-window-range", "trend-tbody"
@@ -825,26 +826,41 @@ function collectText(root, out = []) {
     throw new Error("Multi-card scope label missing: " + liveText);
   }
 
-  // 5. Clicking row expands inline hardware inspection drawer with real API fields
-  const rows = elements["live-tbody"].children;
+  // 5. Clicking rows expands inline drawer with full price, evidence, and hardware fields
+  const rows = elements["live-tbody"].children.slice();
+  if (rows[0].children.length !== 4) {
+    throw new Error("Expected 4 compact columns on live row, got " + rows[0].children.length);
+  }
+  const logos = findNodes(
+    rows[0],
+    (n) => n.tagName === "IMG" && n.className === "provider-logo-img"
+  );
+  if (logos.length !== 1 || !String(logos[0].src || "").startsWith("/static/logos/")) {
+    throw new Error("Expected local provider logo image on live row");
+  }
   rows[0].dispatch("click");
+  rows[1].dispatch("click");
   const detailRows = findNodes(elements["live-tbody"], (n) => n.className.includes("detail-row"));
-  if (detailRows.length !== 1) throw new Error("Hardware drawer did not expand");
+  if (detailRows.length !== 2) throw new Error("Hardware drawers did not expand");
   const drawerText = collectText(detailRows[0]).join("|");
   if (
     !drawerText.includes("16核 Xeon") ||
     !drawerText.includes("550.90") ||
-    !drawerText.includes("含系统盘30G")
+    !drawerText.includes("含系统盘30G") ||
+    !drawerText.includes("¥1.80/卡时") ||
+    !drawerText.includes("S3") ||
+    !drawerText.includes("P2") ||
+    !drawerText.includes("公开免登")
   ) {
-    throw new Error("Hardware drawer missing real fields: " + drawerText);
+    throw new Error("Expanded drawer missing full fields: " + drawerText);
   }
 
-  // 6. Selecting 2 checkboxes raises compare dock and computes exact decimal VRAM costs
+  // 6. Selecting 2 checkboxes inside expanded drawers raises compare dock & computes decimal costs
   const checks = findNodes(
     elements["live-tbody"],
     (n) => n.tagName === "INPUT" && n.className === "row-check"
   );
-  if (checks.length !== 2) throw new Error("Expected 2 compare checkboxes");
+  if (checks.length !== 2) throw new Error("Expected 2 compare checkboxes in expanded drawers");
   checks[0].checked = true;
   checks[0].dispatch("change");
   checks[1].checked = true;
@@ -867,7 +883,7 @@ function collectText(root, out = []) {
   const firstRowText = collectText(elements["live-tbody"].children[0]).join("|");
   if (!firstRowText.includes("A100")) throw new Error("VRAM desc sort failed: " + firstRowText);
 
-  // 8. Command palette opens on '/' and populates matches
+  // 8. Command palette opens on '/', has no default highlight until chosen, highlights selected GPU
   docListeners["keydown"][0]({ key: "/", preventDefault() {} });
   if (elements["cmd-modal"].classList.contains("hidden")) {
     throw new Error("Cmd palette did not open on /");
@@ -875,6 +891,36 @@ function collectText(root, out = []) {
   const cmdText = collectText(elements["cmd-results"]).join("|");
   if (!cmdText.includes("RTX 4090") || !cmdText.includes("智川云")) {
     throw new Error("Cmd palette missing items: " + cmdText);
+  }
+  const initialHighlighted = elements["cmd-results"].children.filter(
+    (c) => c.className.includes("active") || c.className.includes("selected")
+  );
+  if (initialHighlighted.length !== 0) {
+    throw new Error("Cmd palette should not pre-highlight when nothing is selected");
+  }
+  const rtxItem = elements["cmd-results"].children.find((c) => {
+    const t = collectText(c).join("|");
+    return t.includes("RTX 4090") && t.includes("卡型筛选");
+  });
+  if (!rtxItem) throw new Error("Cmd palette missing RTX 4090 model item");
+  rtxItem.dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  docListeners["keydown"][0]({ key: "/", preventDefault() {} });
+  const selectedAfter = elements["cmd-results"].children.filter(
+    (c) => c.className.includes("selected")
+  );
+  if (selectedAfter.length !== 1 || !collectText(selectedAfter[0]).join("|").includes("RTX 4090")) {
+    throw new Error("Cmd palette did not highlight selected RTX 4090");
+  }
+  selectedAfter[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  if (elements["gpu-filter"].value !== "") {
+    throw new Error("Re-clicking selected GPU did not clear gpu-filter");
+  }
+  docListeners["keydown"][0]({ key: "/", preventDefault() {} });
+  elements["cmd-close-btn"].dispatch("click");
+  if (!elements["cmd-modal"].classList.contains("hidden")) {
+    throw new Error("Cmd close button did not close cmd-modal");
   }
 
   process.stdout.write("V03_OK");
@@ -974,7 +1020,7 @@ const ids = [
   "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
   "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
   "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
-  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-results",
+  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-close-btn", "cmd-results",
   "trend-modal", "trend-title", "trend-subtitle", "trend-windows", "trend-close-btn",
   "trend-summary", "trend-reasons", "trend-hover-readout", "trend-svg", "trend-note",
   "trend-window-range", "trend-tbody"
@@ -1483,7 +1529,7 @@ const ids = [
   "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
   "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
   "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
-  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-results",
+  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-close-btn", "cmd-results",
   "trend-modal", "trend-title", "trend-subtitle", "trend-windows", "trend-close-btn",
   "trend-summary", "trend-reasons", "trend-hover-readout", "trend-svg", "trend-note",
   "trend-window-range", "trend-tbody"

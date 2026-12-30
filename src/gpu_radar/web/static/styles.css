@@ -1127,18 +1127,20 @@ html.theme-switching *::after {
 .offer-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 16px;
+  font-size: 15.5px;
 }
 
 #live-table {
   table-layout: fixed;
+  min-width: 720px;
 }
 
 .offer-table th {
   text-align: left;
-  padding: 11px 12px;
+  padding: 12px 18px;
   font-size: 14px;
   font-weight: 600;
+  letter-spacing: 0.01em;
   color: var(--text-muted);
   border-bottom: 1px solid var(--border);
   background: var(--surface-subtle);
@@ -1146,46 +1148,109 @@ html.theme-switching *::after {
 }
 
 .offer-table td {
-  padding: 12px 12px;
+  padding: 14px 18px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
 
-.col-check {
-  width: 42px;
-  text-align: center;
+#live-table .col-provider {
+  width: 31%;
 }
 
-.col-rank {
-  width: 52px;
+#live-table th.col-provider {
+  padding-left: 44px;
 }
 
-.col-provider {
-  width: 14%;
+#live-table .col-spec {
+  width: 27%;
 }
 
-.col-spec {
-  width: 16%;
+#live-table .col-spec .cell-main {
+  font-size: 17.5px;
+  font-weight: 700;
 }
 
-.col-price {
-  width: 15%;
+#live-table .col-spec .cell-sub {
+  font-size: 14.5px;
 }
 
-.col-total {
-  width: 11%;
+#live-table .col-total {
+  width: 17%;
 }
 
-.col-value {
-  width: 14%;
+#live-table .col-actions {
+  width: 25%;
 }
 
-.col-evidence {
-  width: 10%;
+.provider-cell-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
-.col-actions {
-  width: 214px;
+.provider-logo-box {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(17, 17, 19, 0.05);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.provider-logo-box.is-compact {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  padding: 3px;
+}
+
+.provider-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.provider-logo-fallback {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent-ink);
+  line-height: 1;
+}
+
+.provider-cell-text {
+  min-width: 0;
+  flex: 1;
+  margin-left: 2px;
+}
+
+.row-expand-chevron {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--text-faint);
+  font-size: 14px;
+  flex-shrink: 0;
+  transition: transform var(--dur) var(--ease), color var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+
+.offer-row:hover .row-expand-chevron {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+
+.offer-row.is-expanded .row-expand-chevron {
+  transform: rotate(90deg);
+  color: var(--accent-ink);
 }
 
 .align-center {
@@ -1238,7 +1303,13 @@ html.theme-switching *::after {
 }
 
 .sort-btn-right {
-  justify-content: flex-end;
+  flex-direction: row-reverse;
+  justify-content: flex-start;
+  width: 100%;
+}
+
+.sort-btn-center {
+  justify-content: center;
   width: 100%;
 }
 
@@ -1278,13 +1349,13 @@ html.theme-switching *::after {
 .rank-num {
   display: inline-grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   font-weight: 700;
-  font-size: 14px;
+  font-size: 13px;
   color: var(--text-muted);
 }
 
@@ -1297,6 +1368,8 @@ html.theme-switching *::after {
 .cell-main {
   font-size: 16px;
   font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
@@ -1304,9 +1377,10 @@ html.theme-switching *::after {
 }
 
 .cell-sub {
-  font-size: 14px;
+  font-size: 13.5px;
+  line-height: 1.4;
   color: var(--text-faint);
-  margin-top: 3px;
+  margin-top: 5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1316,14 +1390,16 @@ html.theme-switching *::after {
   display: flex;
   flex-direction: row;
   align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
+  justify-content: center;
+  gap: 10px;
   white-space: nowrap;
 }
 
 .price-hero {
-  font-size: 19px;
+  font-size: 20px;
   font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
   color: var(--accent-ink);
 }
 
@@ -1333,18 +1409,26 @@ html.theme-switching *::after {
 
 /* Inline Price Position Micro-Visual */
 .deal-inline {
-  margin-top: 4px;
+  margin-top: 5px;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 3px;
+  gap: 4px;
+}
+
+#live-table .col-total .deal-inline {
+  align-items: flex-start;
+}
+
+#live-table .col-total .deal-badge-row {
+  justify-content: flex-start;
 }
 
 .deal-badge-row {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   justify-content: flex-end;
 }
 
@@ -1352,9 +1436,10 @@ html.theme-switching *::after {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
+  padding: 1px 6px;
   border-radius: 4px;
-  font-size: 13px;
+  font-size: 11.5px;
+  line-height: 1.45;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -1372,16 +1457,20 @@ html.theme-switching *::after {
 }
 
 .deal-badge-muted {
-  background: var(--gray-bg);
+  background: var(--surface-subtle);
   color: var(--text-faint);
   border: 1px solid var(--border);
+  font-weight: 500;
 }
 
 .deal-scope-tag {
-  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  line-height: 1.45;
   color: var(--text-faint);
-  padding: 0 4px;
-  border-radius: 3px;
+  padding: 1px 5px;
+  border-radius: 4px;
   border: 1px solid var(--border);
   background: var(--surface);
   white-space: nowrap;
@@ -1458,18 +1547,20 @@ html.theme-switching *::after {
 .tag-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px;
 }
 
-#live-table .tag-row {
+.col-evidence .tag-row {
+  flex-wrap: nowrap;
   justify-content: center;
 }
 
 .tag {
   display: inline-block;
-  padding: 3px 8px;
+  padding: 2px 6px;
   border-radius: 4px;
-  font-size: 13px;
+  font-size: 12px;
+  line-height: 1.3;
   font-weight: 600;
   background: var(--gray-bg);
   color: var(--gray);
@@ -1499,8 +1590,9 @@ html.theme-switching *::after {
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--text);
-  padding: 6px 11px;
+  padding: 6px 13px;
   font-size: 14px;
+  line-height: 1.4;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -1520,12 +1612,13 @@ html.theme-switching *::after {
 .link-btn {
   display: inline-flex;
   align-items: center;
-  padding: 6px 11px;
+  padding: 6px 13px;
   border-radius: var(--radius-sm);
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent-ink);
   font-size: 14px;
+  line-height: 1.4;
   font-weight: 600;
   text-decoration: none;
   white-space: nowrap;
@@ -1609,6 +1702,36 @@ html.theme-switching *::after {
   font-weight: 600;
   text-align: right;
   word-break: break-all;
+}
+
+.detail-v-inline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.detail-compare-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--dur) var(--ease), color var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+
+.detail-compare-toggle:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--accent-soft);
 }
 
 .detail-actions {
@@ -2023,6 +2146,32 @@ html.theme-switching *::after {
   outline: none;
 }
 
+.cmd-close-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease), color var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+
+.cmd-close-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.cmd-close-btn:active {
+  transform: scale(0.95);
+}
+
 .cmd-results {
   max-height: 320px;
   overflow-y: auto;
@@ -2037,7 +2186,7 @@ html.theme-switching *::after {
   border: 0;
   background: transparent;
   color: var(--text);
-  padding: 7px 10px;
+  padding: 8px 11px;
   border-radius: var(--radius-sm);
   display: flex;
   align-items: center;
@@ -2045,13 +2194,26 @@ html.theme-switching *::after {
   gap: 8px;
   cursor: pointer;
   text-align: left;
-  font-size: 12.5px;
+  font-size: 13.5px;
+  transition: background-color 100ms var(--ease), color 100ms var(--ease);
 }
 
 .cmd-item:hover,
 .cmd-item.active {
   background: var(--accent-soft);
   color: var(--accent-ink);
+}
+
+.cmd-item.selected {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.cmd-item.selected .cmd-item-sub {
+  color: var(--accent-ink);
+  opacity: 0.85;
 }
 
 .cmd-item-sub {
@@ -2489,6 +2651,7 @@ html.theme-switching *::after {
   /* Transform primary live offer table into scannable mobile cards */
   #live-table {
     table-layout: auto;
+    min-width: 0;
   }
   #live-table thead {
     display: none;
@@ -2506,15 +2669,20 @@ html.theme-switching *::after {
     border-bottom: 1px solid var(--border);
   }
   #live-table tr.offer-row td {
-    padding: 0;
+    padding: 0 !important;
     border: 0;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
   }
-  #live-table tr.offer-row td.align-right {
+  #live-table tr.offer-row td.align-right,
+  #live-table tr.offer-row td.align-center {
     text-align: left !important;
     align-items: flex-start;
+  }
+  #live-table .col-evidence .tag-row,
+  #live-table .action-stack {
+    justify-content: flex-start;
   }
   #live-table tr.offer-row td[data-label]::before {
     content: attr(data-label);

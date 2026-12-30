@@ -23,6 +23,23 @@
     "mock-gpu": "Mock 演练源",
   };
 
+  const PROVIDER_LOGOS = {
+    matpool: "/static/logos/matpool.svg",
+    matpool_gpu: "/static/logos/matpool.svg",
+    compshare: "/static/logos/compshare.ico",
+    compshare_gpu: "/static/logos/compshare.ico",
+    autodl: "/static/logos/autodl.png",
+    gpushare: "/static/logos/gpushare.webp",
+    suanjiayun: "/static/logos/suanjiayun.png",
+    suanjiayun_gpu: "/static/logos/suanjiayun.png",
+    gpuhome: "/static/logos/gpuhome.png",
+    gpuhome_gpu: "/static/logos/gpuhome.png",
+    aigalaxy: "/static/logos/aigalaxy.svg",
+    aigalaxy_gpu: "/static/logos/aigalaxy.svg",
+    xiangongyun: "/static/logos/xiangongyun.svg",
+    xiangongyun_gpu: "/static/logos/xiangongyun.svg",
+  };
+
   const REASON_LABELS = {
     access_mode: "非公开/只读授权",
     availability: "当前缺货/状态未知",
@@ -97,6 +114,12 @@
     configuration: "套",
   };
 
+  const ACCESS_MODE_LABELS = {
+    PUBLIC: "公开免登",
+    AUTH_READONLY: "只读授权",
+    AUTH_ORDER: "下单授权",
+  };
+
   const RELAY_STATUS_META = {
     active: { label: "已接力 · 监控中", cls: "pill-ok" },
     synced_standby: { label: "已接力 · 待挂载", cls: "pill-warn" },
@@ -134,7 +157,7 @@
     compareMap: new Map(),
     compareOpen: false,
     cmdOpen: false,
-    cmdIndex: 0,
+    cmdIndex: -1,
     cmdItems: [],
     eventSource: null,
     refreshTimer: null,
@@ -1108,7 +1131,7 @@
   /* -------- Offer Table Cell Builders -------- */
 
   function buildSpecCell(offer) {
-    const td = document.createElement("td");
+    const td = node("td", "col-spec");
     td.setAttribute("data-label", "GPU 规格");
     td.appendChild(node("div", "cell-main num", `${offer.gpu_model_norm} × ${offer.gpu_count}`));
     const parts = [];
@@ -1124,27 +1147,59 @@
     return td;
   }
 
-  function buildProviderCell(offer) {
-    const td = document.createElement("td");
+  function buildProviderLogo(provider, compact = false) {
+    const box = node("span", `provider-logo-box${compact ? " is-compact" : ""}`);
+    box.setAttribute("aria-hidden", "true");
+    const logoUrl = PROVIDER_LOGOS[provider];
+    const fallbackChar = providerLabel(provider).slice(0, 1).toUpperCase() || "?";
+    if (logoUrl) {
+      const img = document.createElement("img");
+      img.className = "provider-logo-img";
+      img.src = logoUrl;
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.addEventListener("error", () => {
+        box.replaceChildren(node("span", "provider-logo-fallback", fallbackChar));
+      });
+      box.appendChild(img);
+    } else {
+      box.appendChild(node("span", "provider-logo-fallback", fallbackChar));
+    }
+    return box;
+  }
+
+  function buildProviderCell(offer, showExpandHint = false) {
+    const td = node("td", "col-provider");
     td.setAttribute("data-label", "平台 / 区域");
-    td.appendChild(node("div", "cell-main", `${providerLabel(offer.provider)} · ${offer.region}`));
     const deadline = expiry(offer);
     const rem = formatRemaining(Number.isFinite(deadline) ? deadline : null);
-    td.appendChild(node("div", "cell-sub num", rem));
-    td.title = `${offer.product} · v${offer.version} · ${rem}`;
+    const wrap = node("div", "provider-cell-wrap");
+    if (showExpandHint) {
+      const chevron = node("span", "row-expand-chevron", "▸");
+      chevron.setAttribute("aria-hidden", "true");
+      wrap.appendChild(chevron);
+    }
+    wrap.appendChild(buildProviderLogo(offer.provider, !showExpandHint));
+    const textWrap = node("div", "provider-cell-text");
+    textWrap.appendChild(node("div", "cell-main", `${providerLabel(offer.provider)} · ${offer.region}`));
+    textWrap.appendChild(node("div", "cell-sub num", rem));
+    wrap.appendChild(textWrap);
+    td.appendChild(wrap);
+    td.title = `${offer.product} · v${offer.version} · ${rem}（点击展开完整数据）`;
     return td;
   }
 
   function buildEvidenceCell(offer, showAvailabilitySub = false) {
-    const td = document.createElement("td");
+    const td = node("td", "col-evidence align-center");
     td.setAttribute("data-label", "三维证据");
     const row = node("div", "tag-row");
     row.appendChild(node("span", `tag num ${["S2", "S3", "S4"].includes(offer.stock_level) ? "tag-ok" : "tag-warn"}`, offer.stock_level));
     row.appendChild(node("span", `tag num ${["P2", "P3"].includes(offer.price_level) ? "tag-ok" : "tag-warn"}`, offer.price_level));
-    if (offer.access_mode && offer.access_mode !== "PUBLIC") {
-      row.appendChild(node("span", "tag num", offer.access_mode));
-    }
     td.appendChild(row);
+    const modeCode = offer.access_mode || "PUBLIC";
+    const modeLabel = ACCESS_MODE_LABELS[modeCode] || modeCode;
+    td.title = `${modeCode} / ${offer.stock_level} / ${offer.price_level}`;
     if (showAvailabilitySub) {
       const availText =
         offer.availability === "available"
@@ -1152,7 +1207,10 @@
           : offer.availability === "unavailable"
             ? "暂无余量"
             : "状态未知";
-      td.appendChild(node("div", "cell-sub", availText));
+      const subText = modeCode !== "PUBLIC" ? `${availText} · ${modeLabel}` : availText;
+      td.appendChild(node("div", "cell-sub", subText));
+    } else {
+      td.appendChild(node("div", "cell-sub", modeLabel));
     }
     return td;
   }
@@ -1284,7 +1342,7 @@
   }
 
   function buildLinkCell(offer, label = "去平台") {
-    const td = document.createElement("td");
+    const td = node("td", "col-actions align-center");
     td.setAttribute("data-label", "操作");
     const stack = node("div", "action-stack");
     if (offer.source && offer.config_hash) {
@@ -1321,7 +1379,13 @@
     pairs.forEach(([k, v, isNum]) => {
       const kv = node("div", "detail-kv");
       kv.appendChild(node("span", "detail-k", k));
-      kv.appendChild(node("span", `detail-v ${isNum ? "num" : ""}`, v));
+      if (v && typeof v === "object" && "tagName" in v) {
+        const valWrap = node("span", `detail-v detail-v-inline ${isNum ? "num" : ""}`);
+        valWrap.appendChild(v);
+        kv.appendChild(valWrap);
+      } else {
+        kv.appendChild(node("span", `detail-v ${isNum ? "num" : ""}`, v));
+      }
       grp.appendChild(kv);
     });
     return grp;
@@ -1344,13 +1408,50 @@
     return parts.join(" · ") || "按基准规则计费";
   }
 
-  function buildDetailRow(offer, colSpan) {
+  function buildDetailRow(offer, colSpan, options = {}) {
+    const { rankIndex = null, allowCompare = false, parentRow = null } = options;
     const tr = node("tr", "detail-row");
     const td = document.createElement("td");
     td.colSpan = colSpan;
 
     const drawer = node("div", "detail-drawer");
     const grid = node("div", "detail-grid");
+
+    const deal = offer.deal && typeof offer.deal === "object" ? offer.deal : null;
+    const detailDealEl = buildDealInline(offer, Boolean(offer.ranked && offer.evidence_live !== false));
+    const unitLine =
+      offer.billing_type === "spot" ? `${unitPrice(offer)} · 抢占式` : unitPrice(offer);
+    const perGbHour = perGbVramHourlyDecimal(offer);
+    const pricingPairs = [
+      ["基础单价", unitLine, true],
+      [
+        "本次预计总价",
+        offer.effective_task_cost !== null && offer.effective_task_cost !== undefined
+          ? `${formatYuan(offer.effective_task_cost, offer.currency)}${offer.billed_minutes ? ` (计 ${offer.billed_minutes}m)` : ""}`
+          : "估价不完整",
+        true,
+      ],
+      ["每 GB 显存时价", perGbHour ? `${formatYuan(perGbHour, offer.currency)}/GB·时` : "不适用", true],
+      [
+        "7 日均价 / P20",
+        deal && (deal.weighted_mean || deal.p20)
+          ? `${deal.weighted_mean ? formatYuan(deal.weighted_mean) : "-"} / ${deal.p20 ? formatYuan(deal.p20) : "-"}`
+          : "暂无历史",
+        true,
+      ],
+      ["7 日定位", detailDealEl || "暂无定位样本", false],
+      [
+        "计费步长 / 准备耗时",
+        `${offer.billing_granularity || 1} 分钟 · 准备 ${offer.setup_time_estimate || 0} 分钟`,
+        true,
+      ],
+      [
+        "计费方式 / 最低限制",
+        `${offer.billing_type || "-"} / ${offer.price_basis || "-"}${offer.minimum_duration ? ` · 起步 ${offer.minimum_duration}m` : ""}${offer.minimum_charge !== null && offer.minimum_charge !== undefined ? ` · 低消 ${formatYuan(offer.minimum_charge, offer.currency)}` : ""}`,
+        true,
+      ],
+    ];
+    grid.appendChild(buildDetailGroup("单价、7 日定位与计费性价比", pricingPairs));
 
     const totalVram = offer.vram_gb ? `${offer.vram_gb}GB × ${offer.gpu_count} = ${offer.vram_gb * offer.gpu_count}GB` : "未披露";
     grid.appendChild(
@@ -1363,17 +1464,6 @@
         ["预置镜像", offer.image || "未披露", false],
       ])
     );
-
-    const perGbHour = perGbVramHourlyDecimal(offer);
-    const billingPairs = [
-      ["计费方式 / 基准", `${offer.billing_type || "-"} / ${offer.price_basis || "-"}`, true],
-      ["计费步长", `${offer.billing_granularity || 1} 分钟`, true],
-      ["最低计费时长", offer.minimum_duration ? `${offer.minimum_duration} 分钟` : "无限制", true],
-      ["最低消费额", offer.minimum_charge !== null && offer.minimum_charge !== undefined ? formatYuan(offer.minimum_charge, offer.currency) : "无", true],
-      ["开机准备耗时", offer.setup_time_estimate ? `${offer.setup_time_estimate} 分钟` : "0 分钟", true],
-      ["每 GB 显存时价", perGbHour ? `${formatYuan(perGbHour, offer.currency)}/GB·时` : "不适用", true],
-    ];
-    grid.appendChild(buildDetailGroup("计费粒度与成本拆解", billingPairs));
 
     const availCountStr =
       offer.available_count !== null && offer.available_count !== undefined
@@ -1389,15 +1479,30 @@
       ])
     );
 
-    grid.appendChild(
-      buildDetailGroup("快照与三维证据时效", [
-        ["快照版本", `v${offer.version}`, true],
-        ["抓取时间", formatDateTime(offer.fetched_at), true],
-        ["库存有效期", formatDateTime(offer.stock_expires_at), true],
-        ["价格有效期", formatDateTime(offer.price_expires_at), true],
-        ["快照截止", offer.expires_at ? formatDateTime(offer.expires_at) : "沿用分项截止", true],
-      ])
+    const modeCode = offer.access_mode || "PUBLIC";
+    const modeLabel = ACCESS_MODE_LABELS[modeCode] || modeCode;
+    const evidenceTags = node("span", "detail-v-inline");
+    evidenceTags.appendChild(
+      node(
+        "span",
+        `tag num ${["S2", "S3", "S4"].includes(offer.stock_level) ? "tag-ok" : "tag-warn"}`,
+        offer.stock_level
+      )
     );
+    evidenceTags.appendChild(
+      node("span", `tag num ${["P2", "P3"].includes(offer.price_level) ? "tag-ok" : "tag-warn"}`, offer.price_level)
+    );
+    evidenceTags.appendChild(node("span", "tag", modeLabel));
+
+    const evidencePairs = [
+      ["三维证据", evidenceTags, false],
+      ["访问模式", `${modeLabel} (${modeCode})`, true],
+      ...(rankIndex !== null ? [["实时榜排名", `#${rankIndex}`, true]] : []),
+      ["快照版本", `v${offer.version}`, true],
+      ["抓取时间", formatDateTime(offer.fetched_at), true],
+      ["库存 / 价格有效期", `${formatDateTime(offer.stock_expires_at, true)} / ${formatDateTime(offer.price_expires_at, true)}`, true],
+    ];
+    grid.appendChild(buildDetailGroup("三维证据与快照时效", evidencePairs));
 
     drawer.appendChild(grid);
 
@@ -1406,6 +1511,26 @@
       node("span", "detail-hash num", `offer_id: ${offer.offer_id} · config_hash: ${offer.config_hash}`)
     );
     const btnRow = node("div", "detail-btn-row");
+    if (allowCompare) {
+      const cmpLabel = node("label", "detail-compare-toggle");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "row-check";
+      cb.checked = state.compareMap.has(offerKey(offer));
+      cb.setAttribute("aria-label", `选择对比 ${offerDisplayTitle(offer)}`);
+      cb.addEventListener("change", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const ok = toggleCompareSelection(offer, cb.checked);
+        if (!ok) {
+          cb.checked = false;
+        } else if (parentRow && parentRow.classList) {
+          parentRow.classList.toggle("is-selected", cb.checked);
+        }
+      });
+      cmpLabel.appendChild(cb);
+      cmpLabel.appendChild(node("span", "", "加入深度对比"));
+      btnRow.appendChild(cmpLabel);
+    }
     if (offer.source && offer.config_hash) {
       const tBtn = node("button", "btn btn-secondary btn-xs", "打开 SVG 价格趋势");
       tBtn.type = "button";
@@ -1822,8 +1947,9 @@
     appendChunk();
   }
 
-  function attachRowToggle(tr, offer, colSpan) {
+  function attachRowToggle(tr, offer, colSpan, detailOptions = {}) {
     const key = offerKey(offer);
+    const opts = { ...detailOptions, parentRow: tr };
     tr.classList.add("offer-row");
     if (state.expandedKeys.has(key)) tr.classList.add("is-expanded");
 
@@ -1842,7 +1968,7 @@
       } else {
         state.expandedKeys.add(key);
         tr.classList.add("is-expanded");
-        const detail = buildDetailRow(offer, colSpan);
+        const detail = buildDetailRow(offer, colSpan, opts);
         if (typeof tr.after === "function") {
           tr.after(detail);
         } else if (tr.parentNode && typeof tr.parentNode.insertBefore === "function") {
@@ -1852,7 +1978,7 @@
     });
 
     if (state.expandedKeys.has(key)) {
-      return [tr, buildDetailRow(offer, colSpan)];
+      return [tr, buildDetailRow(offer, colSpan, opts)];
     }
     return tr;
   }
@@ -1940,7 +2066,7 @@
       value: "每 GB 显存时价",
     };
     el("live-subtitle").textContent =
-      `${data.runtime_minutes} 分钟 · ${sortLabels[state.sortKey] || "任务总花费"}${state.sortDir === "asc" ? "升序" : "降序"}`;
+      `${data.runtime_minutes} 分钟 · ${sortLabels[state.sortKey] || "任务总花费"}${state.sortDir === "asc" ? "升序" : "降序"} · 点击行展开全部数据`;
 
     const hasFilters = Boolean(
       state.gpuModel || state.gpuCount || state.maxCost || state.section !== "all" || state.providerFilter
@@ -1953,75 +2079,35 @@
       (offer, idx) => {
         const tr = document.createElement("tr");
         const key = offerKey(offer);
-        const isSelected = state.compareMap.has(key);
-        if (isSelected) tr.classList.add("is-selected");
+        if (state.compareMap.has(key)) tr.classList.add("is-selected");
 
-        const checkTd = node("td", "col-check");
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.className = "row-check";
-        cb.checked = isSelected;
-        cb.setAttribute("aria-label", `选择对比 ${offerDisplayTitle(offer)}`);
-        cb.addEventListener("change", (ev) => {
-          if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
-          const ok = toggleCompareSelection(offer, cb.checked);
-          if (!ok) {
-            cb.checked = false;
-          } else {
-            tr.classList.toggle("is-selected", cb.checked);
-          }
-        });
-        checkTd.appendChild(cb);
-        tr.appendChild(checkTd);
-
-        const rankTd = node("td", "col-rank");
-        rankTd.setAttribute("data-label", "排名");
-        rankTd.appendChild(node("span", `rank-num num ${idx === 0 ? "rank-top" : ""}`, idx + 1));
-        tr.appendChild(rankTd);
-
-        tr.appendChild(buildProviderCell(offer));
+        tr.appendChild(buildProviderCell(offer, true));
         tr.appendChild(buildSpecCell(offer));
 
-        const hourlyTd = node("td", "align-right num");
-        hourlyTd.setAttribute("data-label", "单价与定位");
-        hourlyTd.appendChild(node("div", "cell-main price-unit-line", unitPrice(offer)));
-        if (offer.billing_type === "spot") {
-          hourlyTd.appendChild(node("div", "cell-sub", "抢占式 · 可能回收"));
-        }
-        const dealEl = buildDealInline(offer, true);
-        if (dealEl) hourlyTd.appendChild(dealEl);
-        tr.appendChild(hourlyTd);
-
-        const totalTd = node("td", "align-right num");
+        const totalTd = node("td", "col-total num");
         totalTd.setAttribute("data-label", "预计总价");
         totalTd.appendChild(node("div", "price-hero", formatYuan(offer.effective_task_cost)));
         if (offer.billed_minutes && offer.billed_minutes !== data.runtime_minutes) {
           totalTd.appendChild(node("div", "cell-sub", `计 ${offer.billed_minutes}m`));
         }
+        const isLiveGoodDeal = Boolean(
+          offer.ranked === true &&
+            offer.evidence_live !== false &&
+            offer.deal &&
+            offer.deal.is_good_deal === true &&
+            offer.deal.badge_eligible !== false
+        );
+        if (isLiveGoodDeal) {
+          const dealEl = buildDealInline(offer, true);
+          if (dealEl) totalTd.appendChild(dealEl);
+        }
         tr.appendChild(totalTd);
 
-        const billingTd = node("td", "align-right num");
-        billingTd.setAttribute("data-label", "计费 / 性价比");
-        const gbHour = perGbVramHourlyDecimal(offer);
-        billingTd.appendChild(
-          node(
-            "div",
-            "cell-main",
-            gbHour ? `${formatYuan(gbHour, offer.currency)}/GB·时` : `步长 ${offer.billing_granularity}m`
-          )
-        );
-        const billParts = [`步长 ${offer.billing_granularity}m`];
-        if (offer.setup_time_estimate > 0) billParts.push(`准备 ${offer.setup_time_estimate}m`);
-        billingTd.appendChild(node("div", "cell-sub", billParts.join(" · ")));
-        if (offer.disk_note) billingTd.title = offer.disk_note;
-        tr.appendChild(billingTd);
-
-        tr.appendChild(buildEvidenceCell(offer, false));
         tr.appendChild(buildLinkCell(offer, "直达核验"));
-        return attachRowToggle(tr, offer, 9);
+        return attachRowToggle(tr, offer, 4, { rankIndex: idx + 1, allowCompare: true });
       },
       "当前筛选条件下暂无符合 S2+/P2+ 准入标准的实时有货条目",
-      9,
+      4,
       renderGen,
       hasFilters ? resetFilters : null
     );
@@ -2174,12 +2260,16 @@
       .sort((a, b) => a.localeCompare(b))
       .forEach((model) => {
         if (!q || model.toLowerCase().includes(q)) {
+          const isSelected = Boolean(
+            state.gpuModel && state.gpuModel.toLowerCase() === model.toLowerCase()
+          );
           out.push({
             kind: "卡型筛选",
             title: model,
-            sub: "应用精确卡型筛选",
+            sub: isSelected ? "当前已选 · 再次点击取消筛选" : "应用精确卡型筛选",
+            selected: isSelected,
             run: () => {
-              el("gpu-filter").value = model;
+              el("gpu-filter").value = isSelected ? "" : model;
               applyFilters();
             },
           });
@@ -2189,12 +2279,14 @@
     Array.from(state.knownProviders).forEach((prov) => {
       const label = providerLabel(prov);
       if (!q || prov.toLowerCase().includes(q) || label.toLowerCase().includes(q)) {
+        const isSelected = Boolean(state.providerFilter && state.providerFilter === prov);
         out.push({
           kind: "平台定位",
           title: label,
-          sub: `仅显示 ${label} (${prov})`,
+          sub: isSelected ? "当前已选 · 再次点击取消筛选" : `仅显示 ${label} (${prov})`,
+          selected: isSelected,
           run: () => {
-            state.providerFilter = prov;
+            state.providerFilter = isSelected ? "" : prov;
             if (state.lastOffersData) renderOffers(state.lastOffersData);
           },
         });
@@ -2202,6 +2294,7 @@
     });
 
     const livePool = state.lastOffersData && Array.isArray(state.lastOffersData.live) ? state.lastOffersData.live : [];
+    let offerAdded = 0;
     for (const offer of livePool) {
       const title = offerDisplayTitle(offer);
       if (
@@ -2213,13 +2306,28 @@
           kind: "查看趋势",
           title,
           sub: `${unitPrice(offer)} · 总价 ${formatYuan(offer.effective_task_cost)}`,
+          selected: false,
           run: () => openTrend(offer),
         });
+        offerAdded += 1;
       }
-      if (out.length >= 24) break;
+      if (offerAdded >= 12) break;
     }
 
-    return out.slice(0, 16);
+    return out;
+  }
+
+  function syncCmdActiveItem() {
+    const list = el("cmd-results");
+    if (!list || !list.children) return;
+    Array.from(list.children).forEach((child, idx) => {
+      if (child.classList && typeof child.classList.toggle === "function") {
+        child.classList.toggle("active", idx === state.cmdIndex);
+      }
+      if (idx === state.cmdIndex && typeof child.scrollIntoView === "function") {
+        child.scrollIntoView({ block: "nearest" });
+      }
+    });
   }
 
   function renderCmdResults() {
@@ -2230,20 +2338,34 @@
       list.appendChild(node("div", "empty-inline", "未匹配到对应卡型或平台"));
       return;
     }
-    if (state.cmdIndex >= state.cmdItems.length) state.cmdIndex = 0;
+    if (state.cmdIndex >= state.cmdItems.length) state.cmdIndex = -1;
+    let selectedBtn = null;
     state.cmdItems.forEach((item, idx) => {
-      const btn = node("button", `cmd-item ${idx === state.cmdIndex ? "active" : ""}`);
+      const classes = ["cmd-item"];
+      if (item.selected) classes.push("selected");
+      if (idx === state.cmdIndex) classes.push("active");
+      const btn = node("button", classes.join(" "));
       btn.type = "button";
       const left = node("span", "", `${item.title}`);
       const right = node("span", "cmd-item-sub num", `${item.kind} · ${item.sub}`);
       btn.appendChild(left);
       btn.appendChild(right);
+      btn.addEventListener("mouseenter", () => {
+        if (state.cmdIndex !== -1) {
+          state.cmdIndex = -1;
+          syncCmdActiveItem();
+        }
+      });
       btn.addEventListener("click", () => {
         closeCmdPalette();
         item.run();
       });
+      if (item.selected && !selectedBtn) selectedBtn = btn;
       list.appendChild(btn);
     });
+    if (selectedBtn && typeof selectedBtn.scrollIntoView === "function") {
+      selectedBtn.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function openCmdPalette() {
@@ -2251,7 +2373,7 @@
     const input = el("cmd-input");
     if (!modal || !input) return;
     state.cmdOpen = true;
-    state.cmdIndex = 0;
+    state.cmdIndex = -1;
     input.value = "";
     state.cmdItems = buildCmdResults("");
     renderCmdResults();
@@ -3848,6 +3970,8 @@
 
     const cmdBtn = el("cmd-trigger-btn");
     if (cmdBtn) cmdBtn.addEventListener("click", openCmdPalette);
+    const cmdCloseBtn = el("cmd-close-btn");
+    if (cmdCloseBtn) cmdCloseBtn.addEventListener("click", closeCmdPalette);
 
     const cmdModal = el("cmd-modal");
     const cmdInput = el("cmd-input");
@@ -3856,7 +3980,7 @@
         if (ev.target === cmdModal) closeCmdPalette();
       });
       cmdInput.addEventListener("input", () => {
-        state.cmdIndex = 0;
+        state.cmdIndex = -1;
         state.cmdItems = buildCmdResults(cmdInput.value);
         renderCmdResults();
       });
@@ -3864,18 +3988,24 @@
         if (ev.key === "ArrowDown") {
           ev.preventDefault();
           if (state.cmdItems.length) {
-            state.cmdIndex = (state.cmdIndex + 1) % state.cmdItems.length;
-            renderCmdResults();
+            state.cmdIndex = state.cmdIndex < 0 ? 0 : (state.cmdIndex + 1) % state.cmdItems.length;
+            syncCmdActiveItem();
           }
         } else if (ev.key === "ArrowUp") {
           ev.preventDefault();
           if (state.cmdItems.length) {
-            state.cmdIndex = (state.cmdIndex - 1 + state.cmdItems.length) % state.cmdItems.length;
-            renderCmdResults();
+            state.cmdIndex =
+              state.cmdIndex <= 0 ? state.cmdItems.length - 1 : state.cmdIndex - 1;
+            syncCmdActiveItem();
           }
         } else if (ev.key === "Enter") {
           ev.preventDefault();
-          const chosen = state.cmdItems[state.cmdIndex];
+          const chosen =
+            state.cmdIndex >= 0
+              ? state.cmdItems[state.cmdIndex]
+              : cmdInput.value.trim()
+                ? state.cmdItems[0]
+                : null;
           if (chosen) {
             closeCmdPalette();
             chosen.run();

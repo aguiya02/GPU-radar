@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GPU Radar · 算力比价终端</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261229g">
+  <link rel="stylesheet" href="/static/styles.css?v=20261230f">
 </head>
 <body>
   <div class="app-shell">
@@ -218,10 +218,6 @@
             <table class="offer-table" id="live-table">
               <thead>
                 <tr>
-                  <th class="col-check" title="勾选以并排对比">
-                    <span class="sr-only">对比</span>
-                  </th>
-                  <th class="col-rank">#</th>
                   <th class="col-provider">平台 / 区域</th>
                   <th class="col-spec">
                     <button type="button" class="sort-btn" data-sort-key="vram">
@@ -229,30 +225,17 @@
                       <span class="sort-indicator" aria-hidden="true"></span>
                     </button>
                   </th>
-                  <th class="col-price align-right">
-                    <button type="button" class="sort-btn sort-btn-right" data-sort-key="unit_price">
-                      <span>单价与 7 日定位</span>
-                      <span class="sort-indicator" aria-hidden="true"></span>
-                    </button>
-                  </th>
-                  <th class="col-total align-right">
-                    <button type="button" class="sort-btn sort-btn-right active asc" data-sort-key="cost">
+                  <th class="col-total">
+                    <button type="button" class="sort-btn active asc" data-sort-key="cost">
                       <span>预计总价</span>
                       <span class="sort-indicator" aria-hidden="true"></span>
                     </button>
                   </th>
-                  <th class="col-value align-right">
-                    <button type="button" class="sort-btn sort-btn-right" data-sort-key="value">
-                      <span>计费 / 性价比</span>
-                      <span class="sort-indicator" aria-hidden="true"></span>
-                    </button>
-                  </th>
-                  <th class="col-evidence align-center">三维证据</th>
-                  <th class="col-actions align-right">操作</th>
+                  <th class="col-actions align-center">操作</th>
                 </tr>
               </thead>
               <tbody id="live-tbody">
-                <tr><td colspan="9" class="empty-cell">加载中...</td></tr>
+                <tr><td colspan="4" class="empty-cell">加载中...</td></tr>
               </tbody>
             </table>
           </div>
@@ -274,8 +257,8 @@
                   <th>GPU 规格</th>
                   <th class="align-right">基础单价</th>
                   <th>缺失费用项</th>
-                  <th>三维证据</th>
-                  <th>趋势 / 核验</th>
+                  <th class="align-center">三维证据</th>
+                  <th class="align-center">趋势 / 核验</th>
                 </tr>
               </thead>
               <tbody id="unranked-tbody"></tbody>
@@ -305,9 +288,9 @@
                   <th>平台 / 区域</th>
                   <th>GPU 规格</th>
                   <th class="align-right">参考单价</th>
-                  <th>三维证据</th>
+                  <th class="align-center">三维证据</th>
                   <th>拦截原因</th>
-                  <th>趋势 / 入口</th>
+                  <th class="align-center">趋势 / 入口</th>
                 </tr>
               </thead>
               <tbody id="ref-tbody">
@@ -417,7 +400,12 @@
           <line x1="20" y1="20" x2="16.2" y2="16.2"></line>
         </svg>
         <input id="cmd-input" type="text" class="cmd-input" placeholder="输入卡型（如 RTX 4090 / A100）或平台名称快速定位..." autocomplete="off">
-        <kbd class="kbd num">ESC</kbd>
+        <button id="cmd-close-btn" type="button" class="cmd-close-btn" aria-label="关闭快捷搜索" title="关闭 (ESC)">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
       <div id="cmd-results" class="cmd-results" role="listbox" aria-label="快捷搜索结果"></div>
       <div class="cmd-foot">
@@ -535,6 +523,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261229g" defer></script>
+  <script src="/static/app.js?v=20261230f" defer></script>
 </body>
 </html>
