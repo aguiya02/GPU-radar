@@ -24,6 +24,7 @@ class OfferPage:
 
     offers: tuple[GPUOffer, ...]
     next_page: str | None = field(default=None, repr=False)
+    complete: bool = field(default=True, repr=False)
 
 
 class AdapterError(Exception):

@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import secrets
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import RLock
@@ -22,7 +23,13 @@ from pydantic import (
 
 from gpu_radar.adapters.base import OfferQuery
 from gpu_radar.core.models import Contract
-from gpu_radar.core.scheduler import Scheduler, scope_of, validate_identifier_alias
+from gpu_radar.core.scheduler import (
+    Priority,
+    Scheduler,
+    scope_of,
+    source_id,
+    validate_identifier_alias,
+)
 from gpu_radar.db.writer import stamp
 
 DEFAULT_ALIAS = "relay-default"
@@ -287,13 +294,16 @@ class RelayService:
             if query.product not in RELAY_PROVIDERS:
                 raise ValueError("Unknown relay platform")
             self.mounted.setdefault((query.product, query.credential_scope), set()).add(query)
-        self._locks = {name: asyncio.Lock() for name in RELAY_PROVIDERS}
+        self._locks: dict[Account, asyncio.Lock] = {}
         self._configured: set[Account] = set()
 
     async def restore(self) -> None:
         for row in await self.db.relay_sessions():
             account = row["provider"], row["account_alias"]
-            if account[0] not in RELAY_PROVIDERS or row["status"] == "unconfigured":
+            if account[0] not in RELAY_PROVIDERS or row["status"] in (
+                "unconfigured",
+                "revoke_pending",
+            ):
                 continue
             try:
                 credentials = await asyncio.to_thread(self.manager.get_credentials, *account)
@@ -302,11 +312,56 @@ class RelayService:
             if credentials is not None:
                 self._configured.add(account)
                 queries = self.mounted.get(account, set())
+                await self.scheduler.relay_deadline(queries)
                 self.scheduler.relay_unconfigured.difference_update(queries)
                 if row["status"] == "circuit_open":
                     self.scheduler.relay_open.update(queries)
         for scope in {scope_of(q) for q in self.scheduler.relay_unconfigured}:
             await self.scheduler.health.reset_unconfigured(scope)
+
+    async def probe_due(self) -> bool:
+        """Consume saved probe requests on the runtime tick, including after restart."""
+        published = False
+        for row in await self.db.read(
+            "SELECT provider,account_alias FROM relay_sessions WHERE probe_pending=1"
+        ):
+            account = row["provider"], row["account_alias"]
+            queries = self.mounted.get(account)
+            if not queries or account not in self._configured:
+                continue
+            deadline = await self.scheduler.relay_deadline(queries)
+            if deadline is None or deadline <= self.scheduler.clock():
+                result = await self.scheduler.refresh(min(queries, key=source_id), Priority.RECHECK)
+                published |= result.status == "published"
+        return published
+
+    async def _state(
+        self, row: sqlite3.Row | None, queries: set[OfferQuery], configured: bool
+    ) -> dict[str, object]:
+        pending = bool(row and row["status"] == "revoke_pending")
+        health = "gray"
+        retry = None
+        if pending:
+            status = "revoke_pending"
+        elif not configured or row is None:
+            status = "unconfigured"
+        elif not queries:
+            status = "synced_standby"
+        else:
+            status = row["status"]
+            states = [(await self.scheduler.health.get(scope_of(q))).status for q in queries]
+            health = min(states, key=("red", "yellow", "green", "gray").index)
+            retry = await self.scheduler.relay_deadline(queries)
+        return {
+            "adapter_mounted": bool(queries),
+            "status": status,
+            "health_status": health,
+            "cleanup_pending": pending,
+            "configured": configured and not pending,
+            "last_error_reason": row["last_error_reason"] if row else None,
+            "last_error_at": row["last_error_at"] if row else None,
+            "retry_at": stamp(retry) if retry and retry > self.scheduler.clock() else None,
+        }
 
     async def status(self) -> dict[str, object]:
         available = await asyncio.to_thread(self.manager.is_available)
@@ -320,15 +375,6 @@ class RelayService:
                 row = sessions.get(account)
                 queries = self.mounted.get(account, set())
                 configured = available and account in self._configured and row is not None
-                status = row["status"] if configured and row else "unconfigured"
-                health = "gray"
-                if queries and configured:
-                    states = [
-                        (await self.scheduler.health.get(scope_of(q))).status for q in queries
-                    ]
-                    health = min(states, key=("red", "yellow", "green", "gray").index)
-                elif status == "active":
-                    status = "synced_standby"
                 providers.append(
                     {
                         "provider": name,
@@ -336,10 +382,7 @@ class RelayService:
                         "account_alias": alias,
                         "console_url": platform.console_url,
                         "allowed_hosts": platform.allowed_hosts,
-                        "adapter_mounted": bool(queries),
-                        "configured": configured,
-                        "status": status,
-                        "health_status": health,
+                        **await self._state(row, queries, configured),
                         "synced_at": row["synced_at"] if row else None,
                         "cookie_count": row["cookie_count"] if row else 0,
                         "header_names": json.loads(row["header_names"]) if row else [],
@@ -350,8 +393,6 @@ class RelayService:
                             ),
                             default=platform.min_interval_seconds,
                         ),
-                        "last_error_reason": row["last_error_reason"] if row else None,
-                        "last_error_at": row["last_error_at"] if row else None,
                     }
                 )
         return {"enabled": True, "keyring_available": available, "providers": providers}
@@ -359,15 +400,20 @@ class RelayService:
     async def sync(self, data: RelaySyncRequest) -> dict[str, object]:
         account = data.provider, data.account_alias
         queries = self.mounted.get(account, set())
-        async with self._locks[data.provider]:
-            await self.scheduler.suspend_relay(queries)
+        async with self._locks.setdefault(account, asyncio.Lock()):
+            await self.scheduler.prepare_relay_sync(queries)
             try:
                 previous = await asyncio.to_thread(self.manager.get_credentials, *account)
                 await asyncio.to_thread(self.manager.save_credentials, data)
                 now = self.scheduler.clock()
                 try:
                     await self.db.save_relay_session(
-                        *account, data.source_origin, len(data.cookies), tuple(data.headers), now
+                        *account,
+                        data.source_origin,
+                        len(data.cookies),
+                        tuple(data.headers),
+                        now,
+                        probe_pending=bool(queries),
                     )
                 except Exception:
                     if previous is None:
@@ -380,21 +426,18 @@ class RelayService:
                 if account in self._configured:
                     self.scheduler.relay_unconfigured.difference_update(queries)
             probe_status = "standby"
-            for query in queries:
-                result = await self.scheduler.probe(query)
+            if queries:
+                result = await self.scheduler.refresh(min(queries, key=source_id), Priority.RECHECK)
                 probe_status = result.status
-                if probe_status == "circuit_open":
-                    break
             rows = await self.db.read(
-                "SELECT status FROM relay_sessions WHERE provider=? AND account_alias=?", *account
+                "SELECT * FROM relay_sessions WHERE provider=? AND account_alias=?", *account
             )
             return {
                 "synced": True,
                 "provider": data.provider,
                 "display_name": RELAY_PROVIDERS[data.provider].display_name,
                 "account_alias": data.account_alias,
-                "adapter_mounted": bool(queries),
-                "status": rows[0][0],
+                **await self._state(rows[0], queries, True),
                 "probe_status": probe_status,
                 "synced_at": stamp(now),
             }
@@ -402,7 +445,7 @@ class RelayService:
     async def revoke(self, provider: str, alias: str) -> None:
         account = provider, alias
         queries = self.mounted.get(account, set())
-        async with self._locks[provider]:
+        async with self._locks.setdefault(account, asyncio.Lock()):
             await self.scheduler.suspend_relay(queries)
             changes = tuple(
                 statement
@@ -411,18 +454,16 @@ class RelayService:
             )
             self._configured.discard(account)
             self.scheduler.relay_open.difference_update(queries)
-            # Disable access even when the vault is locked. Preserve a row for retrying
-            # deletion and prevent a restart from reactivating the old credentials.
-            try:
-                await asyncio.to_thread(self.manager.delete_credentials, *account)
-            except SecretStoreUnavailable:
-                await self.db.transaction(
-                    (
-                        "UPDATE relay_sessions SET status='unconfigured',last_error_reason=NULL,"
-                        "last_error_at=NULL WHERE provider=? AND account_alias=?",
-                        account,
-                    ),
-                    *changes,
-                )
-                raise
-            await self.db.delete_relay_session(*account, extra=changes)
+            # Persist the stop before touching the vault so an interruption also
+            # leaves a retryable session that restore() will never activate.
+            await self.db.transaction(
+                (
+                    "UPDATE relay_sessions SET status='revoke_pending',probe_pending=0,"
+                    "last_error_reason=NULL,last_error_at=NULL "
+                    "WHERE provider=? AND account_alias=?",
+                    account,
+                ),
+                *changes,
+            )
+            await asyncio.to_thread(self.manager.delete_credentials, *account)
+            await self.db.delete_relay_session(*account)

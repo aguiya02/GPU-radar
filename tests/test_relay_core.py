@@ -292,6 +292,7 @@ class Platform(MockAdapter):
         self.now = datetime(2026, 12, 27, tzinfo=UTC)
         super().__init__(lambda: self.now)
         self.calls = 0
+        self.used_headers: list[str] = []
         self.vault = RelayManager(store)
         self.failure: AdapterError | None = None
         self.started = asyncio.Event()
@@ -306,6 +307,7 @@ class Platform(MockAdapter):
             raise self.failure
         credentials = self.vault.get_credentials(query.product, query.credential_scope)
         assert credentials and credentials.cookies[0].value.get_secret_value() == COOKIE["value"]
+        self.used_headers.append(credentials.headers["authorization"].get_secret_value())
         page = await super().fetch_offers(query)
         offer = page.offers[0].model_copy(
             update={
@@ -403,7 +405,12 @@ async def test_relay_cycle_isolated_from_five_sources(tmp_path: Path) -> None:
             await runtime.queue.drain()
             assert len(desktop.received) == len(wechat.received) == cycle
             t2.failure = None
-            assert (await sync_now(client)).json()["status"] == "active"
+            deferred = (await sync_now(client)).json()
+            assert deferred["probe_status"] == "cooldown"
+            assert deferred["last_error_reason"] == reason and t2.calls == before + 2
+            t2.now = datetime.fromisoformat(deferred["retry_at"])
+            assert await runtime.relay.probe_due()
+            assert (await client.get(STATUS)).json()["providers"][0]["status"] == "active"
             assert (await scheduler.health.get(scope)).status == "green"
             assert (await db.relay_sessions())[0]["last_error_reason"] is None
         assert len(await db.read("SELECT 1 FROM notifications WHERE priority='P1'")) == 8
@@ -501,6 +508,16 @@ async def test_revoke_cancels_inflight_read_and_isolates_aliases(tmp_path: Path)
             SYNC, headers={HEADER: token}, json=PAYLOAD | {"account_alias": "second"}
         )
         assert extra.json()["status"] == "synced_standby" and t2.calls == 1
+        assert extra.json()["probe_status"] == "standby" and not extra.json()["adapter_mounted"]
+        assert extra.json()["health_status"] == "gray" and extra.json()["retry_at"] is None
+        aliases = {
+            p["account_alias"]: p
+            for p in (await client.get(STATUS)).json()["providers"]
+            if p["provider"] == "autodl"
+        }
+        assert aliases[DEFAULT_ALIAS]["adapter_mounted"]
+        assert not aliases["second"]["adapter_mounted"]
+        assert aliases["second"]["status"] == "synced_standby"
         t2.now += timedelta(seconds=80)
         t2.started.clear()
         t2.release.clear()
@@ -549,6 +566,7 @@ async def test_delayed_alarm_and_opt_out_rate_limit(tmp_path: Path) -> None:
         await runtime.queue.drain()
         assert not sink.received
         t2.failure = None
+        t2.now += timedelta(seconds=60)
         assert (await sync_now(client)).json()["status"] == "active"
         muted = False
         await runtime.queue.drain()
@@ -574,10 +592,192 @@ async def test_vault_error_on_write_and_revoke_fails_closed(tmp_path: Path) -> N
         with patch.object(store, "delete_secret", side_effect=KeyringError(COOKIE["value"])):
             response = await client.delete(SYNC + "/autodl")
             assert response.status_code == 503 and COOKIE["value"] not in response.text
+        pending = (await client.get(STATUS)).json()["providers"][0]
+        assert pending["cleanup_pending"] and pending["status"] == "revoke_pending"
+        assert not pending["configured"] and pending["health_status"] == "gray"
+        assert not await runtime.db.read(
+            "SELECT 1 FROM price_intervals WHERE source=? AND ends_at>?",
+            source_id(QUERY),
+            stamp(t2.now),
+        )
         assert not (await runtime.db.snapshot(source_id(QUERY)))[1]
     t2.now += timedelta(hours=1)
     async with session(app) as client:
         assert t2.calls == 1
-        assert (await client.get(STATUS)).json()["providers"][0]["status"] == "unconfigured"
-        assert (await client.delete(SYNC + "/autodl")).status_code == 200
+        runtime = app.state.runtime
+        pending = (await client.get(STATUS)).json()["providers"][0]
+        assert pending["status"] == "revoke_pending" and pending["cleanup_pending"]
+        assert not pending["configured"] and pending["health_status"] == "gray"
+        assert not (await runtime.db.snapshot(source_id(QUERY)))[1]
+        assert t2.vault.get_credentials("autodl") is not None
+        assert (await runtime.scheduler.refresh(QUERY)).status == "unconfigured"
+        assert not await runtime.relay.probe_due() and t2.calls == 1
+        for _ in range(2):
+            assert (await client.delete(SYNC + "/autodl")).json()["revoked"]
         assert t2.vault.get_credentials("autodl") is None
+        assert not await runtime.db.relay_sessions()
+        assert not (await client.get(STATUS)).json()["providers"][0]["cleanup_pending"]
+
+
+@pytest.mark.asyncio
+async def test_coalesced_sync_honors_retry_after_across_restart(tmp_path: Path) -> None:
+    store = MemorySecretStore()
+    platform = Platform(store)
+    app = create_app(
+        Settings(data_dir=tmp_path),
+        adapters={QUERY: platform},
+        clock=platform.clock,
+        relay_store=store,
+        relay_policies={QUERY: RelayPolicy(60, 0)},
+    )
+    async with session(app) as client:
+        runtime: Runtime = app.state.runtime
+        replies = await asyncio.gather(*(sync_now(client) for _ in range(3)))
+        assert sorted(r.json()["probe_status"] for r in replies) == [
+            "cooldown",
+            "cooldown",
+            "published",
+        ]
+        assert platform.calls == 1
+        platform.now += timedelta(seconds=60)
+        platform.failure = AdapterError(status_code=429, retry_after_seconds=600)
+        platform.release.clear()
+        platform.started.clear()
+        async with asyncio.timeout(3):
+            job = asyncio.create_task(runtime.scheduler.refresh(QUERY, Priority.SCAN))
+            await platform.started.wait()
+            replacement = asyncio.create_task(sync_now(client))
+            await asyncio.sleep(0)
+            platform.release.set()
+            result = await job
+            assert result.status == "circuit_open"
+            deadline = platform.now + timedelta(seconds=600)
+            assert result.retry_at == deadline
+            reply = (await replacement).json()
+        assert reply["probe_status"] == "cooldown" and reply["retry_at"] == stamp(deadline)
+        assert reply["health_status"] == "red" and reply["last_error_reason"] == "rate_limit"
+        token = (await client.post(PAIR)).json()["token"]
+        for value in ("new", "latest"):
+            saved = await client.post(
+                SYNC, headers={HEADER: token}, json=PAYLOAD | {"headers": {"authorization": value}}
+            )
+            assert saved.json()["probe_status"] == "cooldown"
+        assert platform.calls == 2
+    platform.failure = None
+    platform.now = deadline - timedelta(seconds=1)
+    async with session(app) as client:
+        runtime = app.state.runtime
+        assert platform.calls == 2
+        assert (await client.get(STATUS)).json()["providers"][0]["retry_at"] == stamp(deadline)
+        assert not await runtime.relay.probe_due()
+        assert (await runtime.scheduler.probe(QUERY)).status == "cooldown"
+        assert (await client.post(API + "refresh")).json()["results"][0]["status"] == "cooldown"
+        assert platform.calls == 2
+        platform.now = deadline
+        await asyncio.gather(
+            runtime.relay.probe_due(), runtime.refresh(Priority.SCAN), runtime.refresh()
+        )
+        assert platform.calls == 3 and platform.used_headers == [AUTH["Authorization"], "latest"]
+        assert not await runtime.relay.probe_due()
+        meta = (await client.get(STATUS)).json()["providers"][0]
+        assert meta["status"] == "active" and meta["last_error_reason"] is None
+        assert meta["health_status"] == "green" and meta["last_error_at"] is None
+        platform.now += timedelta(minutes=2)
+        assert not await runtime.relay.probe_due() and platform.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_background_poll_recovers_with_latest_credentials(tmp_path: Path) -> None:
+    store = MemorySecretStore()
+    platform = Platform(store)
+    app = create_app(
+        Settings(data_dir=tmp_path),
+        adapters={QUERY: platform},
+        clock=platform.clock,
+        relay_store=store,
+        relay_policies={QUERY: RelayPolicy(60, 0)},
+    )
+    async with session(app) as client:
+        platform.failure = AdapterError(status_code=401)
+        assert (await sync_now(client)).json()["probe_status"] == "circuit_open"
+        platform.failure = None
+        token = (await client.post(PAIR)).json()["token"]
+        deferred = await client.post(
+            SYNC, headers={HEADER: token}, json=PAYLOAD | {"headers": {"authorization": "last"}}
+        )
+        assert deferred.json()["probe_status"] == "cooldown" and platform.calls == 1
+        # No manual refresh or sync after moving the clock. Only the runtime's
+        # five-second poll can pick up the saved probe before the next scan.
+        runtime: Runtime = app.state.runtime
+        checked = asyncio.Event()
+        original = runtime.check_relay_intents
+
+        async def observe_check() -> None:
+            await original()
+            checked.set()
+
+        with patch.object(runtime, "check_relay_intents", observe_check):
+            platform.now = datetime.fromisoformat(deferred.json()["retry_at"])
+            await asyncio.wait_for(checked.wait(), timeout=10)
+        assert (await client.get(STATUS)).json()["providers"][0]["status"] == "active"
+        assert platform.calls == 2 and platform.used_headers == ["last"]
+
+
+@pytest.mark.asyncio
+async def test_latest_relay_failure_and_health_agree(tmp_path: Path) -> None:
+    store = MemorySecretStore()
+    platform = Platform(store)
+    sink = Sink(DeliveryGroup.WECHAT)
+    app = create_app(
+        Settings(data_dir=tmp_path),
+        adapters={QUERY: platform},
+        clock=platform.clock,
+        relay_store=store,
+        relay_policies={QUERY: RelayPolicy(60, 0)},
+        delivery_plan=DeliveryPlan(desktop=None, wechat_primary=sink),
+    )
+    async with session(app) as client:
+        runtime: Runtime = app.state.runtime
+
+        async def check(color: str, reason: str | None) -> None:
+            state = (await client.get(API + "health")).json()["providers"][0]
+            meta = (await client.get(STATUS)).json()["providers"][0]
+            assert meta["health_status"] == state["status"] == color
+            assert meta["last_error_reason"] == state["last_error_reason"] == reason
+            assert (
+                meta["last_error_at"]
+                == state["last_error_at"]
+                == (stamp(platform.now) if reason else None)
+            )
+            assert meta["retry_at"] == state["retry_at"]
+            if color == "red":
+                assert meta["status"] != "active"
+
+        platform.failure = AdapterError(status_code=401)
+        assert (await sync_now(client)).json()["probe_status"] == "circuit_open"
+        await check("red", "auth")
+        for code, reason in ((200, "schema"), (503, "transport"), (403, "auth")):
+            platform.now += timedelta(minutes=1)
+            platform.failure = AdapterError(status_code=code)
+            reply = (await sync_now(client)).json()
+            assert reply["status"] == "circuit_open" and reply["last_error_reason"] == reason
+            await check("red", reason)
+        assert len(await runtime.db.read("SELECT 1 FROM events WHERE kind='relay_circuit'")) == 1
+        platform.now += timedelta(minutes=1)
+        platform.failure = None
+        assert (await sync_now(client)).json()["probe_status"] == "published"
+        await check("green", None)
+        platform.now += timedelta(minutes=1)
+        platform.failure = AdapterError(status_code=200)
+        assert (await runtime.scheduler.refresh(QUERY)).status == "unknown"
+        await check("red", "schema")
+        platform.failure = None
+        platform.now += timedelta(minutes=1)
+        assert (await runtime.scheduler.refresh(QUERY)).status == "paused"
+        assert (await sync_now(client)).json()["status"] == "active"
+        await check("green", None)
+        platform.failure = AdapterError(status_code=503)
+        for color in ("yellow", "yellow", "red"):
+            platform.now += timedelta(minutes=1)
+            assert (await runtime.scheduler.refresh(QUERY)).status == "unknown"
+            await check(color, "transport")

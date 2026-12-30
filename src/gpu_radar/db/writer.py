@@ -121,10 +121,14 @@ def _write_segment(source: str, config: str, part: PriceInterval) -> tuple[State
 
 
 def _history_sql(
-    source: str, offers: tuple[GPUOffer, ...], observed_at: datetime | None
+    source: str,
+    offers: tuple[GPUOffer, ...],
+    observed_at: datetime | None,
+    *,
+    complete: bool = True,
 ) -> list[Statement]:
     actions: list[Statement] = []
-    if observed_at is not None:
+    if complete and observed_at is not None:
         # An absent configuration is no longer confirmed by the new complete snapshot.
         at = stamp(observed_at)
         actions.extend(
@@ -325,6 +329,20 @@ class Writer:
                 raise RuntimeError(f"SQLite PRAGMA verification failed: {name}")
             self.pragmas[name] = rows[0][0]
         script = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+        columns = await db.execute_fetchall("PRAGMA table_info(relay_sessions)")
+        if columns and not any(row[1] == "probe_pending" for row in columns):
+            # Extend the old CHECK atomically using the schema for fresh installs.
+            # The old revoke failure path kept its retry row as 'unconfigured'.
+            before = "ALTER TABLE relay_sessions RENAME TO legacy_relay_sessions;"
+            after = """
+                INSERT INTO relay_sessions(provider,account_alias,source_origin,cookie_count,
+                    header_names,status,synced_at,last_error_reason,last_error_at)
+                SELECT provider,account_alias,source_origin,cookie_count,header_names,
+                    CASE WHEN status='unconfigured' THEN 'revoke_pending' ELSE status END,
+                    synced_at,last_error_reason,last_error_at FROM legacy_relay_sessions;
+                DROP TABLE legacy_relay_sessions;
+            """
+            script = "\n".join((before, script, after))
         await db.executescript("BEGIN IMMEDIATE;\n" + script + "\nCOMMIT;")
         columns = await db.execute_fetchall("PRAGMA table_info(notifications)")
         if not any(row[1] == "accepted_at" for row in columns):
@@ -416,6 +434,7 @@ class Writer:
         health_key: str = "",
         extra: tuple[Statement, ...] = (),
         observed_at: datetime | None = None,
+        complete: bool = True,
     ) -> bool:
         offers = tuple(representative_offers(offers).values())
         observation = observed_at or max((o.fetched_at for o in offers), default=None)
@@ -423,12 +442,43 @@ class Writer:
         earliest = min((stamp(o.fetched_at) for o in offers), default=watermark)
         if observation and any(o.fetched_at > observation for o in offers):
             return False
+        if complete:
+            merge: tuple[Statement, ...] = (
+                ("DELETE FROM offers WHERE source=?", (source,)),
+                *(
+                    (
+                        "INSERT INTO offers(source,position,payload) VALUES(?,?,?)",
+                        (source, i, pack(o)),
+                    )
+                    for i, o in enumerate(offers)
+                ),
+            )
+        else:
+            # Retain only still-valid, unobserved rows with their original timestamps.
+            # The upsert below preserves the old validity bit until this merge completes.
+            merge = (
+                (
+                    "DELETE FROM offers WHERE source=? AND ("
+                    "NOT (SELECT valid FROM snapshots WHERE source=offers.source) OR "
+                    "json_extract(payload,'$.config_hash') IN (SELECT value FROM json_each(?)) OR "
+                    "julianday(json_extract(payload,'$.stock_expires_at'))<=julianday(?))",
+                    (source, json.dumps([o.config_hash for o in offers]), watermark),
+                ),
+                *(
+                    (
+                        "INSERT INTO offers(source,position,payload) "
+                        "SELECT ?,COALESCE(MAX(position),-1)+1,? FROM offers WHERE source=?",
+                        (source, pack(o), source),
+                    )
+                    for o in offers
+                ),
+            )
         results = await self.transaction(
             (
                 "INSERT INTO snapshots(source,version,health_key) SELECT ?,?,? "
                 "WHERE NOT EXISTS (SELECT 1 FROM source_observations "
                 "WHERE source=? AND observed_at>?) "
-                "ON CONFLICT(source) DO UPDATE SET version=excluded.version,valid=1,"
+                "ON CONFLICT(source) DO UPDATE SET version=excluded.version,"
                 "health_key=excluded.health_key WHERE excluded.version>snapshots.version "
                 "RETURNING version",
                 (source, version, health_key, source, earliest),
@@ -438,12 +488,9 @@ class Writer:
                 "ON CONFLICT(source) DO UPDATE SET observed_at=excluded.observed_at",
                 (source, watermark, watermark),
             ),
-            ("DELETE FROM offers WHERE source=?", (source,)),
-            *(
-                ("INSERT INTO offers(source,position,payload) VALUES(?,?,?)", (source, i, pack(o)))
-                for i, o in enumerate(offers)
-            ),
-            *_history_sql(source, offers, observed_at),
+            *merge,
+            ("UPDATE snapshots SET valid=1 WHERE source=?", (source,)),
+            *_history_sql(source, offers, observed_at, complete=complete),
             *extra,
             guarded=True,
         )
@@ -621,16 +668,19 @@ class Writer:
         cookie_count: int,
         header_names: tuple[str, ...],
         synced_at: datetime,
+        *,
+        probe_pending: bool = False,
     ) -> None:
         # A new token alone doesn't close a circuit. Only publishing a good probe does.
         await self.transaction(
             (
                 """INSERT INTO relay_sessions
-               (provider,account_alias,source_origin,cookie_count,header_names,status,synced_at)
-               VALUES(?,?,?,?,?,'synced_standby',?)
+               (provider,account_alias,source_origin,cookie_count,header_names,status,synced_at,probe_pending)
+               VALUES(?,?,?,?,?,'synced_standby',?,?)
                ON CONFLICT(provider,account_alias) DO UPDATE SET
                source_origin=excluded.source_origin,cookie_count=excluded.cookie_count,
                header_names=excluded.header_names,synced_at=excluded.synced_at,
+               probe_pending=excluded.probe_pending,
                status=CASE WHEN status='circuit_open' THEN status ELSE excluded.status END""",
                 (
                     provider,
@@ -639,6 +689,7 @@ class Writer:
                     cookie_count,
                     json.dumps(sorted(header_names)),
                     stamp(synced_at),
+                    probe_pending,
                 ),
             )
         )
@@ -667,8 +718,9 @@ class Writer:
             raise ValueError("Invalid relay failure")
         await self.transaction(
             (
-                "UPDATE relay_sessions SET status='circuit_open',last_error_reason=?,"
-                "last_error_at=? WHERE provider=? AND account_alias=?",
+                "UPDATE relay_sessions SET status='circuit_open',probe_pending=0,"
+                "last_error_reason=?,last_error_at=? "
+                "WHERE provider=? AND account_alias=?",
                 (reason, stamp(now), provider, account_alias),
             ),
             *extra,

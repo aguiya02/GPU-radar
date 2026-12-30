@@ -124,6 +124,7 @@
     active: { label: "已接力 · 监控中", cls: "pill-ok" },
     synced_standby: { label: "已接力 · 待挂载", cls: "pill-warn" },
     circuit_open: { label: "熔断暂停", cls: "pill-bad" },
+    revoke_pending: { label: "已停扫 · 凭据待清理", cls: "pill-bad" },
     unconfigured: { label: "未接力（参考区）", cls: "pill-muted" },
   };
 
@@ -132,7 +133,11 @@
     rate_limit: "触发平台限流 (429)",
     captcha: "触发人机验证",
     schema: "上游结构异常",
+    transport: "上游网络异常",
+    partial: "分页读取中断",
   };
+
+  const T2_RELAY_PRODUCTS = new Set(["autodl", "gpushare"]);
 
   const state = {
     theme: "light",
@@ -151,11 +156,14 @@
     knownModels: new Set(),
     knownProviders: new Set(),
     tickerPool: [],
+    tickerRuntimeMinutes: 120,
     lastOffersData: null,
     expandedKeys: new Set(),
     compareOrder: [],
     compareMap: new Map(),
+    compareRuntimeMinutes: 120,
     compareOpen: false,
+    tableRenderSeq: new Map(),
     cmdOpen: false,
     cmdIndex: -1,
     cmdItems: [],
@@ -179,6 +187,7 @@
       open: false,
       data: null,
       token: "",
+      tokenGen: 0,
     },
     generation: { offers: 0, health: 0, intents: 0, history: 0, relay: 0 },
   };
@@ -1027,10 +1036,17 @@
       top.appendChild(nameWrap);
 
       if (item.status === "red" && item.source) {
-        const probeBtn = node("button", "btn btn-probe", "人工探测");
-        probeBtn.type = "button";
-        probeBtn.addEventListener("click", () => triggerHealthProbe(item.source, probeBtn));
-        top.appendChild(probeBtn);
+        if (T2_RELAY_PRODUCTS.has(item.product)) {
+          const relayBtn = node("button", "btn btn-probe", "接力处理");
+          relayBtn.type = "button";
+          relayBtn.addEventListener("click", openRelayDrawer);
+          top.appendChild(relayBtn);
+        } else {
+          const probeBtn = node("button", "btn btn-probe", "人工探测");
+          probeBtn.type = "button";
+          probeBtn.addEventListener("click", () => triggerHealthProbe(item.source, probeBtn));
+          top.appendChild(probeBtn);
+        }
       } else {
         top.appendChild(node("span", `pill ${meta.cls}`, meta.label));
       }
@@ -1574,7 +1590,18 @@
     return true;
   }
 
-  function syncCompareSelections(liveOffers) {
+  function syncCompareSelections(liveOffers, options = {}) {
+    const { clearAll = false, runtimeMinutes = state.runtimeMinutes, unfiltered = false } = options;
+    if (clearAll) {
+      state.compareOrder = [];
+      state.compareMap.clear();
+      state.compareRuntimeMinutes = runtimeMinutes;
+      renderCompareDock();
+      if (state.compareOpen) closeCompareDrawer();
+      return;
+    }
+    const runtimeChanged = state.compareRuntimeMinutes !== runtimeMinutes;
+    state.compareRuntimeMinutes = runtimeMinutes;
     const freshByKey = new Map();
     for (const offer of liveOffers) {
       freshByKey.set(offerKey(offer), offer);
@@ -1585,6 +1612,9 @@
       if (freshByKey.has(key)) {
         state.compareMap.set(key, freshByKey.get(key));
         nextOrder.push(key);
+      } else if (unfiltered || runtimeChanged) {
+        // Under unfiltered full refresh or runtime change, any absent offer is stale/removed.
+        state.compareMap.delete(key);
       } else {
         const existing = state.compareMap.get(key);
         if (existing && expiry(existing) > now) {
@@ -1901,7 +1931,14 @@
     btn.setAttribute("aria-label", label);
   }
 
+  function nextTableRenderSeq(tbody) {
+    const next = (state.tableRenderSeq.get(tbody) || 0) + 1;
+    state.tableRenderSeq.set(tbody, next);
+    return next;
+  }
+
   function renderRowsBatched(tbody, items, buildRow, emptyText, colSpan, generation, onEmptyRelax) {
+    const renderSeq = nextTableRenderSeq(tbody);
     tbody.replaceChildren();
     if (!items.length) {
       const tr = document.createElement("tr");
@@ -1924,7 +1961,12 @@
     }
     let offset = 0;
     const appendChunk = () => {
-      if (generation !== state.generation.offers) return;
+      if (
+        generation !== state.generation.offers ||
+        state.tableRenderSeq.get(tbody) !== renderSeq
+      ) {
+        return;
+      }
       const end = Math.min(offset + RENDER_BATCH_SIZE, items.length);
       const container =
         typeof document.createDocumentFragment === "function"
@@ -1989,16 +2031,11 @@
     const renderGen = state.generation.offers;
     const now = Date.now();
     const fresh = item => expiry(item) > now;
-    const rawLive = (data.live || []).filter(fresh);
-    const rawUnranked = (data.unranked || []).filter(fresh);
-    const soonest = Math.min(...[...rawLive, ...rawUnranked].map(expiry));
-    if (Number.isFinite(soonest)) {
-      state.expiryTimer = window.setTimeout(() => {
-        renderOffers(data);
-        scheduleReload();
-      }, Math.min(2147483647, soonest - now));
-    }
-    const rawReference = Array.isArray(data.reference) ? data.reference : [];
+    const hasLivePayload = Array.isArray(data && data.live);
+    const runtimeMinutes = (data && data.runtime_minutes) || state.runtimeMinutes;
+    const rawLive = hasLivePayload ? data.live.filter(fresh) : [];
+    const rawUnranked = Array.isArray(data && data.unranked) ? data.unranked.filter(fresh) : [];
+    const rawReference = Array.isArray(data && data.reference) ? data.reference : [];
 
     const matchProvider = (item) => !state.providerFilter || item.provider === state.providerFilter;
     const liveUnsorted = rawLive.filter(matchProvider);
@@ -2007,12 +2044,43 @@
     const reference = rawReference.filter(matchProvider);
 
     const unfiltered = !state.gpuModel && !state.gpuCount && !state.maxCost && state.section === "all";
-    if (unfiltered) {
+    if (!hasLivePayload) {
+      // Disconnected or failed load: immediately withdraw stale ticker & compare prices.
+      state.tickerPool = [];
+      state.tickerRuntimeMinutes = runtimeMinutes;
+    } else if (unfiltered) {
       state.knownModels = new Set();
       state.knownProviders = new Set();
       state.tickerPool = rawLive.slice();
-    } else if (!state.tickerPool.length && rawLive.length) {
+      state.tickerRuntimeMinutes = runtimeMinutes;
+    } else if (state.tickerRuntimeMinutes !== runtimeMinutes) {
       state.tickerPool = rawLive.slice();
+      state.tickerRuntimeMinutes = runtimeMinutes;
+    } else {
+      state.tickerPool = state.tickerPool.filter(fresh);
+      if (!state.tickerPool.length && rawLive.length) {
+        state.tickerPool = rawLive.slice();
+      }
+    }
+
+    syncCompareSelections(rawLive, {
+      clearAll: !hasLivePayload,
+      runtimeMinutes,
+      unfiltered: unfiltered && !state.providerFilter,
+    });
+
+    const expiryPool = [
+      ...rawLive,
+      ...rawUnranked,
+      ...state.tickerPool,
+      ...Array.from(state.compareMap.values()),
+    ];
+    const soonest = Math.min(...expiryPool.map(expiry));
+    if (Number.isFinite(soonest)) {
+      state.expiryTimer = window.setTimeout(() => {
+        renderOffers(data);
+        scheduleReload();
+      }, Math.max(0, Math.min(2147483647, soonest - now)));
     }
     for (const item of [...rawLive, ...rawUnranked, ...rawReference]) {
       if (item.provider) state.knownProviders.add(item.provider);
@@ -2025,7 +2093,6 @@
     renderActiveFilterTags();
     syncStickySidebarOffset();
     renderMarketTicker(state.tickerPool);
-    syncCompareSelections(rawLive);
     syncSortHeaders();
 
     el("kpi-live").textContent = String(live.length);
@@ -2146,6 +2213,7 @@
         renderGen
       );
     } else {
+      nextTableRenderSeq(unrankedBody);
       unrankedBody.replaceChildren();
       unrankedSection.classList.add("hidden");
     }
@@ -3419,6 +3487,8 @@
           reasons: priorReasons,
         },
       };
+      // Persist degraded snapshot so subsequent theme switches cannot resurrect stale live price.
+      state.trend.renderedData = degraded;
       renderTrendSummary(degraded);
       renderTrendSvg(degraded);
       renderTrendTable(degraded);
@@ -3518,10 +3588,16 @@
     const badge = el("relay-nav-badge");
     if (!badge) return;
     const providers = data && Array.isArray(data.providers) ? data.providers : [];
-    const circuitOpenCount = providers.filter((p) => p.status === "circuit_open").length;
+    const alertCount = providers.filter(
+      (p) =>
+        p.status === "circuit_open" ||
+        p.status === "revoke_pending" ||
+        p.cleanup_pending === true ||
+        (p.configured && p.health_status === "red")
+    ).length;
     const configuredCount = providers.filter((p) => p.configured).length;
-    if (circuitOpenCount > 0) {
-      badge.textContent = `!${circuitOpenCount}`;
+    if (alertCount > 0) {
+      badge.textContent = `!${alertCount}`;
       badge.className = "relay-nav-badge is-alert num";
       return;
     }
@@ -3551,16 +3627,35 @@
       return;
     }
     providers.forEach((item) => {
+      const isRevokePending = item.status === "revoke_pending" || item.cleanup_pending === true;
       const isOpen = item.status === "circuit_open";
-      const card = node("div", `relay-provider-card${isOpen ? " is-circuit-open" : ""}`);
+      const isHealthRed = Boolean(item.configured && item.health_status === "red");
+      const isAlert = isOpen || isRevokePending || isHealthRed;
+      const alias = item.account_alias || "relay-default";
+      const card = node("div", `relay-provider-card${isAlert ? " is-circuit-open" : ""}`);
       const head = node("div", "relay-card-head");
-      head.appendChild(node("span", "relay-card-title", item.display_name || providerLabel(item.provider)));
-      const meta = RELAY_STATUS_META[item.status] || RELAY_STATUS_META.unconfigured;
+      const titleText = item.display_name || providerLabel(item.provider);
+      head.appendChild(
+        node(
+          "span",
+          "relay-card-title",
+          alias !== "relay-default" ? `${titleText} (${alias})` : titleText
+        )
+      );
+      let meta = RELAY_STATUS_META[item.status] || RELAY_STATUS_META.unconfigured;
+      if (isRevokePending) {
+        meta = RELAY_STATUS_META.revoke_pending;
+      } else if (!isOpen && isHealthRed) {
+        meta = { label: "监控异常 · 已暂停", cls: "pill-bad" };
+      } else if (item.status === "synced_standby" && item.adapter_mounted !== false && item.configured) {
+        meta = { label: "已同步 · 冷却待探", cls: "pill-warn" };
+      }
       head.appendChild(node("span", `pill ${meta.cls}`, meta.label));
       card.appendChild(head);
 
       const metaRow = node("div", "relay-card-meta num");
       metaRow.appendChild(node("span", "", `最小间隔 ≥ ${item.min_interval_seconds || 60}s`));
+      metaRow.appendChild(node("span", "", `别名 ${alias}`));
       if (item.configured) {
         metaRow.appendChild(node("span", "", `Cookie ${item.cookie_count || 0}`));
         const hNames = Array.isArray(item.header_names) ? item.header_names : [];
@@ -3568,19 +3663,45 @@
         if (item.synced_at) {
           metaRow.appendChild(node("span", "", `同步 ${formatDateTime(item.synced_at, true)}`));
         }
-      } else {
+        if (item.retry_at) {
+          metaRow.appendChild(node("span", "", `下次可探 ${formatDateTime(item.retry_at, true)}`));
+        }
+      } else if (!isRevokePending) {
         metaRow.appendChild(node("span", "", "未配置会话"));
       }
       card.appendChild(metaRow);
 
-      if (isOpen) {
-        const reasonText =
-          RELAY_ERROR_LABELS[item.last_error_reason] || item.last_error_reason || "会话失效或风控";
+      if (isRevokePending) {
         card.appendChild(
           node(
             "p",
             "relay-circuit-callout",
-            `熔断原因：${reasonText}。请在 Chrome 重新登录该平台并点击扩展「同步到 GPU Radar」一键恢复。`
+            "已停止轮询并失效旧报价，但本机系统钥匙串中的旧凭据尚未清除。请确认钥匙串已解锁后点击下方「重试清除凭据」。"
+          )
+        );
+      } else if (isOpen || isHealthRed) {
+        const reasonCode = item.last_error_reason || "";
+        const reasonText =
+          RELAY_ERROR_LABELS[reasonCode] || reasonCode || "会话失效或风控";
+        const guidance =
+          reasonCode === "schema"
+            ? "上游返回结构发生变更，请检查适配器版本或稍后核验。"
+            : reasonCode === "rate_limit"
+              ? "已触发平台限流冷却，请等待冷却结束后再在 Chrome 扩展重新同步。"
+              : "请在 Chrome 重新登录该平台并点击扩展「同步到 GPU Radar」一键恢复。";
+        card.appendChild(
+          node(
+            "p",
+            "relay-circuit-callout",
+            `${isOpen ? "熔断原因" : "异常原因"}：${reasonText}。${guidance}`
+          )
+        );
+      } else if (item.configured && item.adapter_mounted === false) {
+        card.appendChild(
+          node(
+            "p",
+            "relay-circuit-callout",
+            `当前账号别名「${alias}」未挂载到实机轮询（默认仅监控 relay-default），不会自动抓取。`
           )
         );
       }
@@ -3597,11 +3718,15 @@
         actions.appendChild(node("span", "", ""));
       }
 
-      if (item.configured) {
-        const revokeBtn = node("button", "btn btn-ghost btn-xs", "撤销凭据");
+      if (item.configured || isRevokePending) {
+        const revokeBtn = node(
+          "button",
+          isRevokePending ? "btn btn-probe" : "btn btn-ghost btn-xs",
+          isRevokePending ? "重试清除凭据" : "撤销凭据"
+        );
         revokeBtn.type = "button";
         revokeBtn.addEventListener("click", () => {
-          revokeRelayProvider(item.provider, item.account_alias || "relay-default", revokeBtn);
+          revokeRelayProvider(item.provider, alias, revokeBtn);
         });
         actions.appendChild(revokeBtn);
       }
@@ -3618,12 +3743,22 @@
       state.relay.data = data;
       updateRelayNavBadge(data);
       if (state.relay.open) renderRelayDrawer(data);
-    } catch {
-      // Keep dashboard functional if relay endpoint is temporarily unavailable
+    } catch (err) {
+      if (generation !== state.generation.relay) return;
+      if (state.relay.open) {
+        const list = el("relay-provider-list");
+        if (list) {
+          list.replaceChildren(
+            node("div", "empty-inline", `读取 T2 接力状态失败：${err && err.message ? err.message : "连接异常"}`)
+          );
+        }
+        showToast(`读取 T2 接力状态失败：${err && err.message ? err.message : "连接异常"}`, "err");
+      }
     }
   }
 
   async function fetchRelayToken(rotate = false) {
+    const tokenGen = ++state.relay.tokenGen;
     const fetchBtn = el("relay-token-fetch-btn");
     const rotateBtn = el("relay-token-rotate-btn");
     const copyBtn = el("relay-token-copy-btn");
@@ -3635,6 +3770,7 @@
         method: "POST",
         body: JSON.stringify({ rotate: Boolean(rotate) }),
       });
+      if (!state.relay.open || tokenGen !== state.relay.tokenGen) return;
       state.relay.token = res && typeof res.token === "string" ? res.token : "";
       if (codeEl) {
         codeEl.textContent = state.relay.token || "••••••••••••••••••••••••••••••••";
@@ -3642,6 +3778,7 @@
       if (copyBtn) copyBtn.disabled = !state.relay.token;
       showToast(rotate ? "配对口令已轮换，请在 Chrome 扩展中更新保存" : "已获取本机配对口令");
     } catch (err) {
+      if (!state.relay.open || tokenGen !== state.relay.tokenGen) return;
       showToast(`获取配对口令失败：${err.message}`, "err");
     } finally {
       if (fetchBtn) fetchBtn.disabled = false;
@@ -3674,12 +3811,14 @@
       await Promise.all([loadRelayStatus(), loadHealth(), loadOffers()]);
     } catch (err) {
       showToast(`撤销失败：${err.message}`, "err");
+      await loadRelayStatus();
       if (btn && btn.isConnected) btn.disabled = false;
     }
   }
 
   function openRelayDrawer() {
     state.relay.open = true;
+    state.relay.tokenGen++;
     state.relay.token = "";
     const codeEl = el("relay-token-value");
     if (codeEl) codeEl.textContent = "••••••••••••••••••••••••••••••••";
@@ -3693,6 +3832,7 @@
 
   function closeRelayDrawer() {
     state.relay.open = false;
+    state.relay.tokenGen++;
     state.relay.token = "";
     const codeEl = el("relay-token-value");
     if (codeEl) codeEl.textContent = "••••••••••••••••••••••••••••••••";

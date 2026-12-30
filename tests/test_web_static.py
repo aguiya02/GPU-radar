@@ -107,7 +107,7 @@ def test_p1_03_trend_modal_clears_stale_dom_and_withdraws_live_state_on_disconne
     assert "function trendBindingKey(" in js
     assert 'invalidateTrendLiveState("实时流断开重连中")' in js
     assert "function renderRowsBatched(" in js
-    assert "?v=20261230f" in html
+    assert "?v=20261230h" in html
 
     node = shutil.which("node")
     if not node:
@@ -1740,3 +1740,370 @@ function collectText(root, out = []) {
     )
     assert proc.returncode == 0, f"Node T2 relay harness failed: {proc.stderr}"
     assert proc.stdout.strip() == "T2_RELAY_DOM_OK"
+
+
+def test_r3_p1_09_to_12_and_relay_drawer_states() -> None:
+    """R3 regression: real toast-bar, zero stale prices, theme after disconnect, batch seq."""
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    # P1-09: toast-bar must genuinely exist in index.html & styles.css
+    assert 'id="toast-bar"' in html
+    assert ".toast-bar" in css and ".toast-err" in css
+    assert "tableRenderSeq" in js
+    assert "state.trend.renderedData = degraded" in js
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...xs) { xs.forEach((x) => this.set.add(x)); }
+  remove(...xs) { xs.forEach((x) => this.set.delete(x)); }
+  toggle(x, force) {
+    if (force === undefined) {
+      if (this.set.has(x)) this.set.delete(x); else this.set.add(x);
+    } else if (force) this.set.add(x); else this.set.delete(x);
+  }
+  contains(x) { return this.set.has(x); }
+}
+
+class FakeElement {
+  constructor(tag, id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.namespaceURI = tag === "svg"
+      ? "http://www.w3.org/2000/svg"
+      : "http://www.w3.org/1999/xhtml";
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = {};
+    this.dataset = {};
+    this.classList = new FakeClassList();
+    this.listeners = {};
+    this.textContent = "";
+    this.value = "";
+    this.className = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.open = false;
+    this.isConnected = true;
+    this.style = {};
+  }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 ? (this.parentNode.children[i + 1] || null) : null;
+  }
+  get nextSibling() { return this.nextElementSibling; }
+  closest() { return null; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  prepend(...cs) { cs.forEach((c) => { c.parentNode = this; }); this.children.unshift(...cs); }
+  after(c) {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) { c.parentNode = this.parentNode; this.parentNode.children.splice(i + 1, 0, c); }
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) this.parentNode.children.splice(i, 1);
+    this.parentNode = null;
+  }
+  replaceChildren(...cs) {
+    this.children.forEach((c) => { c.parentNode = null; });
+    this.children = [];
+    cs.forEach((c) => this.appendChild(c));
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, payload = {}) {
+    const e = { target: this, preventDefault() {}, stopPropagation() {}, ...payload };
+    (this.listeners[ev] || []).forEach((fn) => fn(e));
+  }
+}
+
+const htmlSource = fs.readFileSync(process.argv[2], "utf8");
+const realHtmlIds = new Set();
+for (const m of htmlSource.matchAll(/\bid="([^"]+)"/g)) realHtmlIds.add(m[1]);
+
+const ids = [
+  "mode-badge", "sse-badge", "sse-text", "last-updated", "refresh-btn", "refresh-btn-label",
+  "theme-toggle-btn", "theme-icon-sun", "theme-icon-moon", "toast-bar",
+  "relay-open-btn", "relay-nav-badge", "relay-modal", "relay-close-btn", "relay-keyring-warn",
+  "relay-token-fetch-btn", "relay-token-copy-btn", "relay-token-rotate-btn",
+  "relay-token-value", "relay-refresh-btn", "relay-provider-list", "relay-provider-count",
+  "health-grid", "health-toggle-btn", "health-summary-pill", "market-ticker",
+  "runtime-input", "runtime-slider", "runtime-slider-readout", "gpu-filter",
+  "gpu-model-list", "gpu-quick-chips", "active-filters", "count-filter", "max-cost-filter",
+  "section-filter", "apply-filter-btn", "reset-filter-btn", "kpi-live", "kpi-good-deals",
+  "kpi-lowest", "kpi-unranked", "kpi-reference", "kpi-intents", "live-count-badge",
+  "live-subtitle", "live-tbody", "unranked-section", "unranked-count-badge", "unranked-tbody",
+  "ref-section", "ref-count-badge", "ref-toggle-btn", "ref-body-wrap", "ref-tbody",
+  "notify-status-hint", "notify-dnd-note", "intent-form", "intent-gpu", "intent-count",
+  "intent-runtime", "intent-budget", "intent-vram", "intent-error", "intent-list",
+  "clear-events-btn", "event-log", "compare-dock", "compare-count", "compare-chips",
+  "compare-clear-btn", "compare-open-btn", "compare-drawer", "compare-drawer-sub",
+  "compare-close-btn", "compare-body", "cmd-modal", "cmd-input", "cmd-close-btn", "cmd-results",
+  "trend-modal", "trend-title", "trend-subtitle", "trend-windows", "trend-close-btn",
+  "trend-summary", "trend-reasons", "trend-hover-readout", "trend-svg", "trend-note",
+  "trend-window-range", "trend-tbody"
+];
+for (const id of ids) {
+  if (!realHtmlIds.has(id)) {
+    throw new Error("Harness ID missing in real index.html: " + id);
+  }
+}
+
+const elements = Object.fromEntries(
+  ids.map((id) => [id, new FakeElement(id === "trend-svg" ? "svg" : "div", id)])
+);
+elements["runtime-input"].value = "120";
+elements["section-filter"].value = "all";
+elements["trend-modal"].classList.add("hidden");
+elements["compare-dock"].classList.add("hidden");
+elements["compare-drawer"].classList.add("hidden");
+elements["relay-modal"].classList.add("hidden");
+elements["cmd-modal"].classList.add("hidden");
+
+const docEl = new FakeElement("html");
+const docListeners = {};
+const sortBtns = ["vram", "cost"].map((k) => {
+  const b = new FakeElement("button");
+  b.dataset.sortKey = k;
+  return b;
+});
+const trendChips = [24, 72, 168, 720].map((h) => {
+  const c = new FakeElement("button");
+  c.dataset.hours = String(h);
+  return c;
+});
+const document = {
+  hidden: false,
+  documentElement: docEl,
+  getElementById: (id) => elements[id] || null,
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".sort-btn") return sortBtns;
+    if (sel === "#trend-windows .chip") return trendChips;
+    return [];
+  },
+  addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+};
+
+let sseInstance = null;
+class FakeEventSource {
+  constructor() { sseInstance = this; }
+  addEventListener() {}
+  close() {}
+}
+
+function makeOffer(i, cost) {
+  return {
+    source: "a".repeat(64), offer_id: "o-" + i, config_hash: "cfg-" + i,
+    provider: i % 2 === 0 ? "gpuhome" : "aigalaxy", product: "p", region: "华东",
+    gpu_model_norm: i % 2 === 0 ? "RTX 4090" : "A100", gpu_count: 1,
+    vram_gb: i % 2 === 0 ? 24 : 40, raw_price: "1.50", currency: "CNY",
+    billing_type: "on_demand", price_basis: "per_gpu", billing_granularity: 1,
+    effective_task_cost: String(cost), billed_minutes: 120, estimate_status: "exact",
+    access_mode: "PUBLIC", stock_level: "S3", price_level: "P2",
+    availability: "available", available_count: 2, count_unit: "gpu",
+    ranked: true, evidence_live: true, reasons: [], version: 1,
+    fetched_at: "2026-12-30T00:00:00Z", stock_expires_at: "2099-01-01T00:00:00Z",
+    price_expires_at: "2099-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z",
+    deal: {
+      is_good_deal: true, badge_eligible: true, current_price: "1.500000",
+      p20: "1.600000", weighted_mean: "1.800000", query_coverage: "0.95",
+      price_coverage: "0.95", priced_seconds: 100000, reasons: [],
+    },
+  };
+}
+
+const hundredOffers = Array.from(
+  { length: 100 },
+  (_, i) => makeOffer(i, (1 + i * 0.01).toFixed(2))
+);
+let currentOffersResp = { runtime_minutes: 120, live: hundredOffers, unranked: [], reference: [] };
+
+const relayStatusResp = {
+  enabled: true,
+  keyring_available: true,
+  providers: [
+    {
+      provider: "autodl", display_name: "AutoDL", account_alias: "relay-default",
+      console_url: "https://www.autodl.com/market/list", allowed_hosts: ["www.autodl.com"],
+      adapter_mounted: true, configured: false, status: "revoke_pending", cleanup_pending: true,
+      health_status: "gray", synced_at: null, cookie_count: 0, header_names: [],
+      min_interval_seconds: 60, last_error_reason: null, last_error_at: null,
+    },
+    {
+      provider: "gpushare", display_name: "恒源云", account_alias: "relay-default",
+      console_url: "https://gpushare.com/store", allowed_hosts: ["gpushare.com"],
+      adapter_mounted: true, configured: true, status: "synced_standby", cleanup_pending: false,
+      health_status: "red", synced_at: "2026-12-30T00:00:00Z", cookie_count: 1,
+      header_names: ["authorization"], min_interval_seconds: 60,
+      last_error_reason: "schema", last_error_at: "2026-12-30T00:05:00Z",
+    },
+  ],
+};
+
+async function fetch(url) {
+  if (url === "/api/v1/health") {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        mode: "watch", mock: false, providers: [],
+        notifications: {
+          desktop: { enabled: true, reason: "ok" },
+          wechat: { enabled: true, reason: "ok" },
+        },
+      }),
+    };
+  }
+  if (url === "/api/v1/auth/status") {
+    return { ok: true, status: 200, json: async () => relayStatusResp };
+  }
+  if (url.startsWith("/api/v1/offers")) {
+    return { ok: true, status: 200, json: async () => currentOffersResp };
+  }
+  if (url.startsWith("/api/v1/intents")) {
+    return { ok: true, status: 200, json: async () => [] };
+  }
+  if (url.startsWith("/api/v1/history")) {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        source: "a".repeat(64), config_hash: "cfg-0",
+        window_start: "2026-12-23T00:00:00Z", window_end: "2026-12-30T00:00:00Z",
+        window_hours: 168, price_unit: "cny_per_hour", truncated: false,
+        deal: {
+          is_good_deal: true, current_price: "1.500000", weighted_mean: "1.800000",
+          p20: "1.600000", query_coverage: "0.95", price_coverage: "0.95",
+          priced_seconds: 100000, window_hours: 168, reasons: [],
+        },
+        intervals: [{
+          start: "2026-12-29T00:00:00Z", end: "2026-12-30T00:00:00Z",
+          availability: "available", price: "1.500000",
+        }],
+      }),
+    };
+  }
+  throw new Error("Unexpected URL: " + url);
+}
+
+const sandbox = {
+  document,
+  window: { setTimeout, clearTimeout },
+  setTimeout, clearTimeout,
+  EventSource: FakeEventSource,
+  fetch, URL, URLSearchParams, Date, Math, Number, String, Array, Object,
+  Set, Map, JSON, Error, Promise, encodeURIComponent,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+
+function findNodes(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of root.children || []) findNodes(c, pred, out);
+  return out;
+}
+function collectText(root, out = []) {
+  if (!root) return out;
+  if (root.textContent) out.push(root.textContent);
+  for (const c of root.children || []) collectText(c, out);
+  return out;
+}
+
+(async () => {
+  await docListeners["DOMContentLoaded"][0]();
+  // Immediately re-sort while initial 100-row batched render has second chunk (20 rows) pending!
+  await new Promise((r) => setTimeout(r, 0));
+  sortBtns[0].dispatch("click");
+  await new Promise((r) => setTimeout(r, 30));
+
+  // P1-12: live-tbody must have strictly 100 rows (never 120 mixed rows)
+  if (elements["live-tbody"].children.length !== 100) {
+    throw new Error("P1-12 batch mixing bug: expected 100 rows, got " +
+      elements["live-tbody"].children.length);
+  }
+
+  // P1-09: invalid count triggers visible toast in real toast-bar
+  elements["count-filter"].value = "abc";
+  elements["apply-filter-btn"].dispatch("click");
+  const toastText = collectText(elements["toast-bar"]).join("|");
+  if (!toastText.includes("卡数须为")) {
+    throw new Error("P1-09 toast missing on invalid filter: " + toastText);
+  }
+  elements["count-filter"].value = "";
+
+  // P1-03 + P1-05: relay drawer shows retry cleanup for revoke_pending & red alert for active+red
+  elements["relay-open-btn"].dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const relayText = collectText(elements["relay-provider-list"]).join("|");
+  if (!relayText.includes("重试清除凭据") || !relayText.includes("监控异常")) {
+    throw new Error("P1-03/05 relay drawer states missing: " + relayText);
+  }
+  elements["relay-close-btn"].dispatch("click");
+
+  // P1-10 + P1-11: open trend + select 2 compare rows, then trigger SSE disconnect + theme switch
+  elements["live-tbody"].children[0].dispatch("click");
+  elements["live-tbody"].children[2].dispatch("click");
+  const checks = findNodes(
+    elements["live-tbody"],
+    (n) => n.tagName === "INPUT" && n.className === "row-check"
+  );
+  checks[0].checked = true; checks[0].dispatch("change");
+  checks[1].checked = true; checks[1].dispatch("change");
+  if (elements["compare-dock"].classList.contains("hidden")) {
+    throw new Error("Compare dock should be visible before disconnect");
+  }
+  const trendBtn = findNodes(
+    elements["live-tbody"],
+    (n) => n.tagName === "BUTTON" && n.textContent === "价格趋势"
+  )[0];
+  trendBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Trigger SSE disconnect -> withdraws ticker, compare dock, and trend live price
+  sseInstance.onerror();
+  const tickerAfter = collectText(elements["market-ticker"]).join("|");
+  if (tickerAfter.includes("RTX 4090") || tickerAfter.includes("A100")) {
+    throw new Error("P1-10 stale ticker survived disconnect: " + tickerAfter);
+  }
+  if (!elements["compare-dock"].classList.contains("hidden")) {
+    throw new Error("P1-10 stale compare dock survived disconnect");
+  }
+
+  // P1-11: switch theme after disconnect must NOT resurrect current price dot in SVG
+  elements["theme-toggle-btn"].dispatch("click");
+  const svgTitlesAfterTheme = findNodes(
+    elements["trend-svg"],
+    (n) => n.tagName === "TITLE"
+  ).map((n) => n.textContent).join("|");
+  if (svgTitlesAfterTheme.includes("当前规范价")) {
+    throw new Error("P1-11 theme switch resurrected stale current price: " + svgTitlesAfterTheme);
+  }
+
+  process.stdout.write("R3_FRONTEND_OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(  # noqa: S603
+        [node, "-e", harness, str(STATIC_DIR / "app.js"), str(STATIC_DIR / "index.html")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node R3 frontend harness failed: {proc.stderr}"
+    assert proc.stdout.strip() == "R3_FRONTEND_OK"

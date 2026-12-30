@@ -285,6 +285,49 @@ def _classify_error_payload(code: object, msg: object, *, status_code: int) -> A
     return AdapterError(status_code=status_code)
 
 
+async def _read_error_preview(response: httpx.Response, limit: int = 2048) -> str:
+    """Best-effort bounded preview for 401/403 challenge classification.
+
+    Never loses the HTTP status code when the upstream stream aborts or exceeds *limit*.
+    """
+    buf = bytearray()
+    try:
+        async for chunk in response.aiter_bytes(min(limit, 1024)):
+            if not chunk:
+                continue
+            remaining = limit - len(buf)
+            if remaining <= 0:
+                break
+            buf.extend(chunk[:remaining])
+            if len(buf) >= limit:
+                break
+    except (httpx.HTTPError, OSError, ValueError):
+        pass
+    return buf.decode("utf-8", errors="ignore")
+
+
+def _extract_optional_nonneg_int(
+    row: dict[str, object],
+    keys: tuple[str, ...],
+    *,
+    status_code: int,
+) -> tuple[int | None, bool]:
+    """Return `(value, conflict)` across synonymous optional count keys."""
+    found: list[int] = []
+    for key in keys:
+        if key not in row or row[key] is None:
+            continue
+        val = _as_exact_int(row[key])
+        if val is None or val < 0:
+            raise AdapterError(status_code=status_code)
+        found.append(val)
+    if not found:
+        return None, False
+    if len(set(found)) > 1:
+        return None, True
+    return found[0], False
+
+
 def _looks_like_challenge_text(text: str) -> bool:
     sample = text[:2048].casefold()
     return any(hint in sample for hint in _CAPTCHA_HINTS) or "<html" in sample
@@ -414,6 +457,21 @@ def parse_autodl_machines(
         ):
             raise AdapterError(status_code=status_code)
 
+        gpu_total_num, total_conflict = _extract_optional_nonneg_int(
+            row, ("gpu_all_num", "gpu_total_num", "gpu_num"), status_code=status_code
+        )
+        gpu_used_num, used_conflict = _extract_optional_nonneg_int(
+            row, ("gpu_order_num", "gpu_used_num"), status_code=status_code
+        )
+        inventory_conflict = total_conflict or used_conflict
+        if gpu_total_num is not None:
+            if gpu_idle_num > gpu_total_num:
+                inventory_conflict = True
+            if gpu_used_num is not None and (
+                gpu_used_num > gpu_total_num or gpu_idle_num + gpu_used_num > gpu_total_num
+            ):
+                inventory_conflict = True
+
         hourly_per_gpu = Decimal(payg_price) / _MILLIYUAN_DIVISOR
         try:
             micro(hourly_per_gpu)
@@ -425,7 +483,7 @@ def parse_autodl_machines(
         driver = _as_str(row.get("driver_version"))
         zone = _as_str(row.get("machine_alias"))
 
-        if not payg_enabled or restricted or gpu_idle_num == 0:
+        if not payg_enabled or restricted or inventory_conflict or gpu_idle_num == 0:
             counts_to_emit = (1,)
         else:
             counts_to_emit = tuple(t for t in valid_tiers if t <= gpu_idle_num)
@@ -440,7 +498,7 @@ def parse_autodl_machines(
             except ValueError:
                 raise AdapterError(status_code=status_code) from None
 
-            if restricted:
+            if restricted or inventory_conflict:
                 stock_level = StockLevel.S1
                 availability = Availability.UNKNOWN
                 avail_count: int | None = None
@@ -631,7 +689,7 @@ class AutoDLAdapter(ReadOnlyAdapter):
                         url = urljoin(url, location)
                         continue
                     if response.status_code in (401, 403):
-                        preview = (await response.aread())[:2048].decode("utf-8", errors="ignore")
+                        preview = await _read_error_preview(response, limit=2048)
                         is_captcha = _looks_like_challenge_text(preview)
                         raise AdapterError(
                             status_code=response.status_code,
@@ -779,9 +837,34 @@ class AutoDLAdapter(ReadOnlyAdapter):
         if query.region not in {"", "all"}:
             offers = tuple(item for item in offers if item.region == query.region)
 
-        next_page = (
-            str(page_index + 1)
-            if raw_count >= self._page_size and page_index < self._max_pages
+        data_obj = _as_dict(payload.get("data"))
+        max_page = (
+            _optional_exact_int(data_obj, "max_page", status_code=200)
+            if data_obj is not None
             else None
         )
-        return OfferPage(offers=offers, next_page=next_page)
+        result_total = (
+            _optional_exact_int(data_obj, "result_total", status_code=200)
+            if data_obj is not None
+            else None
+        )
+        if max_page is not None and max_page < 0:
+            raise AdapterError(status_code=200)
+        if result_total is not None and result_total < 0:
+            raise AdapterError(status_code=200)
+        if (
+            result_total is not None and result_total > 0 and page_index == 1 and raw_count == 0
+        ) or (max_page is not None and max_page > 0 and page_index == 1 and raw_count == 0):
+            raise AdapterError(status_code=200)
+
+        has_more = raw_count >= self._page_size
+        if max_page is not None:
+            has_more = page_index < max_page
+        elif result_total is not None:
+            has_more = page_index * self._page_size < result_total
+
+        if has_more and page_index < self._max_pages:
+            return OfferPage(offers=offers, next_page=str(page_index + 1), complete=True)
+        if has_more:
+            return OfferPage(offers=offers, next_page=None, complete=False)
+        return OfferPage(offers=offers, next_page=None, complete=True)

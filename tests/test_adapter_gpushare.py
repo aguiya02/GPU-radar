@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -314,3 +315,69 @@ async def test_gpushare_adapter_circuit_breakers_missing_auth_401_429_captcha_an
             with pytest.raises(AdapterError) as exc:
                 await adapter.fetch_offers(default_gpushare_query())
             assert exc.value.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_gpushare_p1_02_and_p1_06_stream_abort_403_and_truncation_contract() -> None:
+    """P1-02: 401/403 preserves status on stream abort; P1-06: total mismatch & truncation."""
+    store = MemorySecretStore()
+    manager = RelayManager(store)
+    manager.save_credentials(_make_credentials("tok-p1"))
+
+    class _AbortingStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"forbidden"
+            raise httpx.ReadError("reset")
+
+        async def aclose(self) -> None:
+            return None
+
+    for status in (401, 403):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r, st=status: httpx.Response(st, stream=_AbortingStream())
+            )
+        ) as client:
+            adapter = GpushareAdapter(
+                client, lambda alias: manager.get_credentials("gpushare", alias), clock=lambda: NOW
+            )
+            with pytest.raises(AdapterError) as exc:
+                await adapter.fetch_offers(default_gpushare_query())
+            assert exc.value.status_code == status
+
+    # P1-06: total=3 with page_size=1 and max_pages=2 marks page 2 complete=False.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "status": "0",
+                    "data": {"total": 3, "list": [_sample_machine(machine_id="m-1")]},
+                },
+            )
+        )
+    ) as client:
+        adapter = GpushareAdapter(
+            client,
+            lambda alias: manager.get_credentials("gpushare", alias),
+            page_size=1,
+            max_pages=2,
+            clock=lambda: NOW,
+        )
+        p1 = await adapter.fetch_offers(default_gpushare_query())
+        assert p1.next_page == "2" and p1.complete is True
+        p2 = await adapter.fetch_offers(replace(default_gpushare_query(), page="2"))
+        assert p2.next_page is None and p2.complete is False
+
+    # P1-06: total=3 with empty first page raises AdapterError instead of empty snapshot.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"status": "0", "data": {"total": 3, "list": []}})
+        )
+    ) as client:
+        adapter = GpushareAdapter(
+            client, lambda alias: manager.get_credentials("gpushare", alias), clock=lambda: NOW
+        )
+        with pytest.raises(AdapterError) as exc_empty:
+            await adapter.fetch_offers(default_gpushare_query())
+        assert exc_empty.value.status_code == 200

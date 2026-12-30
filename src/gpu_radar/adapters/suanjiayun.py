@@ -121,6 +121,58 @@ def _parse_retry_after(header_value: str | None, now: datetime) -> int | None:
         return None
 
 
+_HOURLY_PRICE_UNITS = frozenset({"小时", "hour", "元/小时", "元/卡时"})
+
+
+def _parse_suanjiayun_hourly_price(
+    row: dict[str, object], *, status_code: int
+) -> tuple[Decimal | None, PriceLevel]:
+    """Extract verified per-GPU hourly price.
+
+    Distinguishes missing ``amountPrice`` from malformed values (raising ``AdapterError``),
+    requires an explicit hourly unit on fallback ``price`` objects, and downgrades to ``P0``
+    reference when unit evidence is missing or primary/fallback prices disagree.
+    """
+    has_primary = "amountPrice" in row and row["amountPrice"] is not None
+    primary: Decimal | None = None
+    if has_primary:
+        primary = _as_exact_decimal(row["amountPrice"])
+        if primary is None or primary < 0:
+            raise AdapterError(status_code=status_code)
+
+    raw_price_obj = row.get("price")
+    fallback: Decimal | None = None
+    if raw_price_obj is not None:
+        price_obj = _as_dict(raw_price_obj)
+        if price_obj is None:
+            raise AdapterError(status_code=status_code)
+        unit_raw = price_obj.get("unit")
+        if unit_raw is not None and not isinstance(unit_raw, str):
+            raise AdapterError(status_code=status_code)
+        unit_str = _as_str(unit_raw)
+        if unit_str is not None and unit_str.casefold() in _HOURLY_PRICE_UNITS:
+            raw_val = price_obj.get("value")
+            if raw_val is not None:
+                parsed_val = _as_exact_decimal(raw_val)
+                if parsed_val is None or parsed_val < 0:
+                    raise AdapterError(status_code=status_code)
+                fallback = parsed_val
+
+    if primary is not None:
+        if fallback is not None and fallback != primary:
+            return None, PriceLevel.P0
+        return primary, PriceLevel.P2
+
+    if fallback is not None:
+        return fallback, PriceLevel.P2
+
+    # Missing amountPrice and fallback price lacks an explicit hourly unit -> reference only.
+    if raw_price_obj is not None:
+        return None, PriceLevel.P0
+
+    raise AdapterError(status_code=status_code)
+
+
 def _as_dict(value: object) -> dict[str, object] | None:
     if not isinstance(value, dict):
         return None
@@ -364,11 +416,7 @@ def parse_suanjiayun_nodes(
         gpu_type = _as_dict(row.get("gpuType"))
         gpu_sum = _as_exact_int(row.get("gpuSum"))
         gpu_used = _as_exact_int(row.get("gpuUsed"))
-        hourly_per_gpu = _as_exact_decimal(row.get("amountPrice"))
-        if hourly_per_gpu is None:
-            price_obj = _as_dict(row.get("price"))
-            if price_obj is not None and _as_str(price_obj.get("unit")) in {None, "小时", "hour"}:
-                hourly_per_gpu = _as_exact_decimal(price_obj.get("value"))
+        hourly_per_gpu, price_level = _parse_suanjiayun_hourly_price(row, status_code=status_code)
 
         if (
             node_id is None
@@ -379,8 +427,6 @@ def parse_suanjiayun_nodes(
             or gpu_sum < 0
             or gpu_used is None
             or gpu_used < 0
-            or hourly_per_gpu is None
-            or hourly_per_gpu < 0
         ):
             raise AdapterError(status_code=status_code)
 
@@ -397,10 +443,11 @@ def parse_suanjiayun_nodes(
         if not gpu_model_norm:
             raise AdapterError(status_code=status_code)
 
-        try:
-            micro(hourly_per_gpu)
-        except ValueError:
-            raise AdapterError(status_code=status_code) from None
+        if hourly_per_gpu is not None:
+            try:
+                micro(hourly_per_gpu)
+            except ValueError:
+                raise AdapterError(status_code=status_code) from None
 
         container_type = (_as_str(row.get("containerType")) or "").casefold()
         is_offline = container_type == "offline"
@@ -430,16 +477,22 @@ def parse_suanjiayun_nodes(
         node_vt = _optional_exact_int(row, "versionType", status_code=status_code)
         effective_vt = version_type if node_vt is None else node_vt
 
-        counts_to_emit = tuple(t for t in valid_tiers if t <= idle_gpus) if idle_gpus > 0 else (1,)
+        counts_to_emit = (
+            tuple(t for t in valid_tiers if t <= idle_gpus)
+            if idle_gpus > 0 and price_level == PriceLevel.P2
+            else (1,)
+        )
         if len(offers) + len(counts_to_emit) > MAX_OFFERS:
             raise AdapterError(status_code=status_code)
 
         for gpu_count in counts_to_emit:
-            total_hourly = hourly_per_gpu * Decimal(gpu_count)
-            try:
-                micro(total_hourly)
-            except ValueError:
-                raise AdapterError(status_code=status_code) from None
+            total_hourly: Decimal | None = None
+            if hourly_per_gpu is not None:
+                total_hourly = hourly_per_gpu * Decimal(gpu_count)
+                try:
+                    micro(total_hourly)
+                except ValueError:
+                    raise AdapterError(status_code=status_code) from None
 
             availability = (
                 Availability.AVAILABLE if idle_gpus >= gpu_count else Availability.UNAVAILABLE
@@ -473,7 +526,7 @@ def parse_suanjiayun_nodes(
                     config_hash=f"suanjiayun-v1:{digest}",
                     access_mode=AccessMode.PUBLIC,
                     stock_level=StockLevel.S3,
-                    price_level=PriceLevel.P2,
+                    price_level=price_level,
                     availability=availability,
                     available_count=avail_count,
                     count_unit="gpu",

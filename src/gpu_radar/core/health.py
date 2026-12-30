@@ -97,10 +97,11 @@ class HealthMonitor:
     def unconfigured_sql(self, scope: HealthKey) -> tuple[Statement, ...]:
         now = self.clock()
         state = scope.initial().model_copy(update={"auth_status": "unconfigured"})
+        # A locked vault at startup must not erase the account's Retry-After.
         return (
             (
                 "INSERT INTO provider_health VALUES(?,?,NULL,NULL) ON CONFLICT(health_key) "
-                "DO UPDATE SET payload=excluded.payload,expires_at=NULL,retry_at=NULL",
+                "DO UPDATE SET payload=excluded.payload,expires_at=NULL",
                 (scope.key, state.model_dump_json()),
             ),
             ("UPDATE snapshots SET valid=0 WHERE health_key=?", (scope.key,)),
@@ -136,6 +137,7 @@ class HealthMonitor:
         retry: datetime | None = None,
         pause: bool = False,
         invalidate_auth: bool = False,
+        relay: bool = False,
     ) -> tuple[Statement, ...]:
         """Return SQL to commit together with the corresponding snapshot or invalidation."""
         now = self.clock()
@@ -187,6 +189,17 @@ class HealthMonitor:
             ),
             event("health", state.model_dump(mode="json"), now),
         ]
+        if relay and failure:
+            # A red schema/transport failure pauses a source without starting
+            # another authentication alarm cycle. Preserve an existing circuit.
+            actions.append(
+                (
+                    "UPDATE relay_sessions SET probe_pending=0,last_error_reason=?,last_error_at=?,"
+                    "status=CASE WHEN status='active' AND ?='red' THEN 'synced_standby' "
+                    "ELSE status END WHERE provider=? AND account_alias=?",
+                    (failure, stamp(now), status, scope.product, scope.account_id),
+                )
+            )
         if status == "red":
             actions.append(
                 event(

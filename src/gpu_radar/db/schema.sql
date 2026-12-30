@@ -10,8 +10,9 @@ CREATE TABLE IF NOT EXISTS relay_sessions (
     provider TEXT NOT NULL, account_alias TEXT NOT NULL, source_origin TEXT NOT NULL,
     cookie_count INTEGER NOT NULL CHECK(cookie_count BETWEEN 0 AND 32),
     header_names TEXT NOT NULL CHECK(json_type(header_names)='array'),
-    status TEXT NOT NULL CHECK(status IN ('unconfigured','synced_standby','active','circuit_open')),
+    status TEXT NOT NULL CHECK(status IN ('unconfigured','synced_standby','active','circuit_open','revoke_pending')),
     synced_at TEXT, last_error_reason TEXT, last_error_at TEXT,
+    probe_pending INTEGER NOT NULL DEFAULT 0 CHECK(probe_pending IN (0,1)),
     PRIMARY KEY(provider,account_alias)
 );
 CREATE TABLE IF NOT EXISTS capabilities (

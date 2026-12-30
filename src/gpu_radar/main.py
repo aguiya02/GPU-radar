@@ -599,6 +599,8 @@ class Runtime:
                 saved = await self.db.health(scope.key)
                 if saved and saved[0].status == "green" and saved[1] and saved[1] <= self.clock():
                     await self.scheduler.health.get(scope)
+            if self.scheduler.relay_policies and await self.relay.probe_due():
+                await self.check_relay_intents()
             active = any(i.enabled for i in await self.db.intents())
             if elapsed >= (30 if active else 120):
                 await self.refresh(Priority.WISHLIST if active else Priority.SCAN)

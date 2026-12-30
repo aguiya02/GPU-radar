@@ -477,7 +477,7 @@ def install_routes(app: FastAPI) -> None:
     async def index() -> Response:
         page = static / "index.html"
         if page.is_file():
-            return FileResponse(page)
+            return FileResponse(page, headers={"Cache-Control": "no-cache"})
         return JSONResponse({"message": "GPU Radar API ready", "docs": "/docs"})
 
     @app.exception_handler(RequestValidationError)
@@ -555,16 +555,22 @@ def install_routes(app: FastAPI) -> None:
     async def health(request: Request) -> Json:
         board = _board(request)
         providers: list[Json] = []
+        sessions = {(r["provider"], r["account_alias"]): r for r in await board.db.relay_sessions()}
         for source, scope in board.sources.items():
             state = await board.health.get(scope)
             saved = await board.db.health(scope.key)
-            providers.append(
-                {
-                    **state.model_dump(mode="json"),
-                    "source": source,
-                    "retry_at": saved[2] if saved else None,
-                }
-            )
+            retry = saved[2] if saved else None
+            item: Json = {**state.model_dump(mode="json"), "source": source, "retry_at": retry}
+            if scope.product in RELAY_PROVIDERS:
+                session = sessions.get((scope.product, scope.account_id))
+                item.update(
+                    retry_at=stamp(retry)
+                    if retry and retry > board.clock() and state.auth_status != "unconfigured"
+                    else None,
+                    last_error_reason=session["last_error_reason"] if session else None,
+                    last_error_at=session["last_error_at"] if session else None,
+                )
+            providers.append(item)
         background = board.background()
         notifications: dict[str, dict[str, object]] = (
             board.notifications()

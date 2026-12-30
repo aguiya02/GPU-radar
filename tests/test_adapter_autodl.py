@@ -1,4 +1,5 @@
 import json
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -404,3 +405,103 @@ async def test_autodl_adapter_blocks_bad_redirects_and_deep_json() -> None:
         with pytest.raises(AdapterError) as exc:
             await adapter.fetch_offers(default_autodl_query())
         assert exc.value.status_code == 200
+
+
+def test_autodl_p1_07_contradictory_inventory_downgrades_to_reference() -> None:
+    """P1-07: contradictory total/used/idle counts must never emit live multi-GPU offers."""
+    conflict_cases = (
+        {**_sample_machine(gpu_idle_num=4), "gpu_total_num": 1, "gpu_used_num": 1},
+        {**_sample_machine(gpu_idle_num=4), "gpu_all_num": 2, "gpu_order_num": 0},
+        {**_sample_machine(gpu_idle_num=2), "gpu_total_num": 4, "gpu_used_num": 3},
+        {**_sample_machine(gpu_idle_num=2), "gpu_all_num": 4, "gpu_total_num": 8},
+    )
+    for row in conflict_cases:
+        offers, raw_count = parse_autodl_machines(
+            {"code": "Success", "data": {"list": [row]}},
+            account_id="relay-default",
+            fetched_at=NOW,
+        )
+        assert raw_count == 1
+        assert len(offers) == 1
+        offer = offers[0]
+        assert offer.gpu_count == 1
+        assert offer.stock_level == StockLevel.S1
+        assert offer.availability == Availability.UNKNOWN
+        assert offer.available_count is None
+        assert not evaluate_evidence(offer, now=NOW).is_live
+
+    # Malformed optional total/used fields (bool or negative) raise AdapterError.
+    for bad in (
+        {**_sample_machine(gpu_idle_num=2), "gpu_total_num": True},
+        {**_sample_machine(gpu_idle_num=2), "gpu_used_num": -1},
+    ):
+        with pytest.raises(AdapterError):
+            parse_autodl_machines(
+                {"code": "Success", "data": {"list": [bad]}},
+                account_id="relay-default",
+                fetched_at=NOW,
+            )
+
+    # Consistent optional totals keep normal live multi-GPU offers.
+    consistent = {**_sample_machine(gpu_idle_num=4), "gpu_total_num": 8, "gpu_used_num": 4}
+    ok_offers, _ = parse_autodl_machines(
+        {"code": "Success", "data": {"list": [consistent]}},
+        account_id="relay-default",
+        fetched_at=NOW,
+    )
+    assert [o.gpu_count for o in ok_offers] == [1, 2, 4]
+    assert all(evaluate_evidence(o, now=NOW).is_live for o in ok_offers)
+
+
+@pytest.mark.asyncio
+async def test_autodl_p1_02_and_p1_06_stream_abort_403_and_truncation_flag() -> None:
+    """P1-02: 401/403 keeps status_code even if body stream aborts; P1-06: marks truncated page."""
+    store = MemorySecretStore()
+    manager = RelayManager(store)
+    manager.save_credentials(_make_credentials())
+
+    class _AbortingStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"access denied"
+            raise httpx.ReadError("connection reset mid-body")
+
+        async def aclose(self) -> None:
+            return None
+
+    for status in (401, 403):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r, st=status: httpx.Response(st, stream=_AbortingStream())
+            )
+        ) as client:
+            adapter = AutoDLAdapter(
+                client,
+                lambda alias: manager.get_credentials("autodl", alias),
+                region_sign_list=("west-B",),
+                clock=lambda: NOW,
+            )
+            with pytest.raises(AdapterError) as exc:
+                await adapter.fetch_offers(default_autodl_query())
+            assert exc.value.status_code == status
+
+    # P1-06: full last page at max_pages marks OfferPage.complete=False.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={"code": "Success", "data": {"list": [_sample_machine(machine_id="m-1")]}},
+            )
+        )
+    ) as client:
+        adapter = AutoDLAdapter(
+            client,
+            lambda alias: manager.get_credentials("autodl", alias),
+            region_sign_list=("west-B",),
+            page_size=1,
+            max_pages=2,
+            clock=lambda: NOW,
+        )
+        p1 = await adapter.fetch_offers(default_autodl_query())
+        assert p1.next_page == "2" and p1.complete is True
+        p2 = await adapter.fetch_offers(replace(default_autodl_query(), page="2"))
+        assert p2.next_page is None and p2.complete is False

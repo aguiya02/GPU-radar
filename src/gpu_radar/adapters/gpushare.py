@@ -333,6 +333,27 @@ def _classify_error_payload(status: object, msg: object, *, status_code: int) ->
     return AdapterError(status_code=status_code)
 
 
+async def _read_error_preview(response: httpx.Response, limit: int = 2048) -> str:
+    """Best-effort bounded preview for 401/403 challenge classification.
+
+    Never loses the HTTP status code when the upstream stream aborts or exceeds *limit*.
+    """
+    buf = bytearray()
+    try:
+        async for chunk in response.aiter_bytes(min(limit, 1024)):
+            if not chunk:
+                continue
+            remaining = limit - len(buf)
+            if remaining <= 0:
+                break
+            buf.extend(chunk[:remaining])
+            if len(buf) >= limit:
+                break
+    except (httpx.HTTPError, OSError, ValueError):
+        pass
+    return buf.decode("utf-8", errors="ignore")
+
+
 def _looks_like_challenge_text(text: str) -> bool:
     sample = text[:2048].casefold()
     return any(hint in sample for hint in _CAPTCHA_HINTS) or "<html" in sample
@@ -622,7 +643,7 @@ class GpushareAdapter(ReadOnlyAdapter):
                         params = None
                         continue
                     if response.status_code in (401, 403):
-                        preview = (await response.aread())[:2048].decode("utf-8", errors="ignore")
+                        preview = await _read_error_preview(response, limit=2048)
                         is_captcha = _looks_like_challenge_text(preview)
                         raise AdapterError(
                             status_code=response.status_code,
@@ -711,8 +732,22 @@ class GpushareAdapter(ReadOnlyAdapter):
         if query.region not in {"", "all"}:
             offers = tuple(item for item in offers if item.region == query.region)
 
-        has_more = raw_count >= self._page_size and page_index < self._max_pages
-        if has_more and total_count is not None and page_index * self._page_size >= total_count:
-            has_more = False
-        next_page = str(page_index + 1) if has_more else None
-        return OfferPage(offers=offers, next_page=next_page)
+        if total_count is not None and total_count < 0:
+            raise AdapterError(status_code=200)
+        if (
+            total_count is not None
+            and raw_count == 0
+            and (page_index - 1) * self._page_size < total_count
+        ):
+            raise AdapterError(status_code=200)
+
+        if total_count is not None:
+            has_more = page_index * self._page_size < total_count
+        else:
+            has_more = raw_count >= self._page_size
+
+        if has_more and page_index < self._max_pages:
+            return OfferPage(offers=offers, next_page=str(page_index + 1), complete=True)
+        if has_more:
+            return OfferPage(offers=offers, next_page=None, complete=False)
+        return OfferPage(offers=offers, next_page=None, complete=True)

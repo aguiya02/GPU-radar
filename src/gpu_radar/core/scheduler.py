@@ -33,6 +33,13 @@ def validate_identifier_alias(
     return value
 
 
+def _retry_deadline(now: datetime, seconds: int) -> datetime:
+    maximum = datetime.max.replace(tzinfo=UTC)
+    if seconds >= (maximum - now).total_seconds():
+        return maximum
+    return now + timedelta(seconds=seconds)
+
+
 class Priority(IntEnum):
     PROTECTION = 0
     RECHECK = 1
@@ -80,6 +87,7 @@ class Refresh:
     status: str
     version: int | None = None
     retry_at: datetime | None = None
+    complete: bool = True
 
 
 @dataclass
@@ -120,7 +128,7 @@ class Scheduler:
         self.relay_policies = {canonical(q): p for q, p in (relay_policies or {}).items()}
         self.relay_unconfigured = {canonical(q) for q in relay_unconfigured or ()}
         self.relay_open: set[OfferQuery] = set()
-        self._relay_next: dict[OfferQuery, datetime] = {}
+        self._relay_next: dict[tuple[str, str], datetime] = {}
         if (
             not self.relay_policies.keys() <= self.adapters.keys()
             or not self.relay_unconfigured <= self.relay_policies.keys()
@@ -172,8 +180,28 @@ class Scheduler:
         if q not in self.relay_policies:
             self._probes.add(q)
 
+    async def relay_deadline(self, queries: set[OfferQuery]) -> datetime | None:
+        """Include persisted deadlines after a restart and across sibling endpoints."""
+        deadline = None
+        for q in queries:
+            account = q.product, q.credential_scope
+            saved = await self.db.health(scope_of(q).key)
+            current = self._relay_next.get(account)
+            if saved and saved[2] and (not current or saved[2] > current):
+                current = self._relay_next[account] = saved[2]
+            if current and (not deadline or current > deadline):
+                deadline = current
+        return deadline
+
+    async def prepare_relay_sync(self, queries: set[OfferQuery]) -> None:
+        # A simultaneous market read owns its cooldown (including Retry-After).
+        # Drain it before replacing credentials. Only revoke may cancel that read.
+        while flights := [self._flights[q].future for q in queries if q in self._flights]:
+            await asyncio.gather(*(asyncio.shield(f) for f in flights))
+        self.relay_unconfigured.update(queries)
+
     async def suspend_relay(self, queries: set[OfferQuery]) -> None:
-        """Close admission first, then drain old flights before replacing a session."""
+        """Close admission and cancel old reads before revoking a session."""
         self.relay_unconfigured.update(queries)
         self._probes.difference_update(queries)
         for q in queries:
@@ -270,11 +298,18 @@ class Scheduler:
         policy = self.relay_policies.get(q)
         if q in self.relay_unconfigured:
             return Refresh(source, "unconfigured")
+        account = q.product, q.credential_scope
+        if policy:
+            pending = await self.db.read(
+                "SELECT probe_pending FROM relay_sessions WHERE provider=? AND account_alias=?",
+                *account,
+            )
+            probe = probe or bool(pending and pending[0][0])
         if q in self.relay_open and not probe:
-            return Refresh(source, "paused")
+            return Refresh(source, "paused", retry_at=self._relay_next.get(account))
         # Protect even a read whose timestamp/commit is rejected. Normal successful
         # and failed reads additionally persist their deadline across restarts.
-        deadline = self._relay_next.get(q)
+        deadline = self._relay_next.get(account)
         if last and self.clock() < last:
             return await self._clock_anomaly(scope, source, last)
         retry = deadline
@@ -284,11 +319,12 @@ class Scheduler:
                 retry = persisted
             if state.status == "red" and not probe:
                 return Refresh(source, "paused", retry_at=retry)
-        if retry and retry > self.clock() and not (policy and probe):
+        if retry and retry > self.clock():
             return Refresh(source, "cooldown" if policy else "backoff", retry_at=retry)
         version = next(self._versions)
         started = monotonic_ns()
         items: list[GPUOffer] = []
+        snapshot_complete = True
         seen: set[str | None] = set()
         page = q.page
         failure: Failure | None = None
@@ -333,6 +369,7 @@ class Scheduler:
                         ):
                             raise ValueError("Private offer in a public scope")
                         validated_page.append(item)
+                    snapshot_complete = snapshot_complete and getattr(response, "complete", True)
                     items.extend(validated_page)
                     page = response.next_page
                     if page is None:
@@ -359,12 +396,18 @@ class Scheduler:
             return Refresh(source, "unconfigured")
         cooldown = policy.next_allowed(observed) if policy else None
         if cooldown:
-            self._relay_next[q] = cooldown
-        if policy and (
-            failure in ("auth", "captcha")
-            or (failure == "rate_limit" and policy.circuit_break_on_rate_limit)
+            if delay is not None and delay >= 0:
+                cooldown = max(cooldown, _retry_deadline(observed, delay))
+            self._relay_next[account] = cooldown
+        if (
+            policy
+            and cooldown
+            and (
+                failure in ("auth", "captcha")
+                or (failure == "rate_limit" and policy.circuit_break_on_rate_limit)
+            )
         ):
-            return await self._open_circuit(scope, source, failure, latency, observed)
+            return await self._open_circuit(scope, source, failure, latency, observed, cooldown)
         if last and observed < last:
             return await self._clock_anomaly(scope, source, last)
         if not failure:
@@ -376,7 +419,14 @@ class Scheduler:
                 ):
                     return await self._clock_anomaly(scope, source, last)
                 published = await self._publish(
-                    scope, source, items, version, latency, observed, cooldown
+                    scope,
+                    source,
+                    items,
+                    version,
+                    latency,
+                    observed,
+                    cooldown,
+                    complete=snapshot_complete,
                 )
                 if policy and published.status == "published":
                     self.relay_open.discard(q)
@@ -387,12 +437,18 @@ class Scheduler:
         return await self._failed(scope, source, failure, delay, failures, latency, cooldown)
 
     async def _open_circuit(
-        self, scope: HealthKey, source: str, reason: Failure, latency: int, now: datetime
+        self,
+        scope: HealthKey,
+        source: str,
+        reason: Failure,
+        latency: int,
+        now: datetime,
+        retry_at: datetime,
     ) -> Refresh:
         # Workers serialize private scopes by (product, account). Persist the alarm and
         # red state together, including the notification jobs for the first transition.
         changes = await self.health.record(
-            scope, latency=latency, failure=reason, pause=True, invalidate_auth=True
+            scope, latency=latency, failure=reason, pause=True, invalidate_auth=True, retry=retry_at
         )
         changes += (("UPDATE snapshots SET valid=0 WHERE health_key=?", (scope.key,)),)
         changes += invalidate_history(scope.key, now)
@@ -419,7 +475,7 @@ class Scheduler:
         )
         if not opened and self.wake_notifications:
             self.wake_notifications()
-        return Refresh(source, "circuit_open")
+        return Refresh(source, "circuit_open", retry_at=retry_at)
 
     async def _clock_anomaly(self, scope: HealthKey, source: str, last: datetime | None) -> Refresh:
         # Do not call _failed: an out-of-order failure must not truncate evidence.
@@ -451,15 +507,18 @@ class Scheduler:
         if delay is None or delay < 0:
             delay = (1 << min(failures + 1, 8)) + secrets.randbelow(3)
         now = self.clock().astimezone(UTC)
-        maximum = datetime.max.replace(tzinfo=UTC)
-        pause = delay > 86400 * 30 or delay >= (maximum - now).total_seconds()
-        retry_at = (
-            maximum if delay >= (maximum - now).total_seconds() else now + timedelta(seconds=delay)
-        )
+        retry_at = _retry_deadline(now, delay)
+        pause = delay > 86400 * 30 or retry_at == datetime.max.replace(tzinfo=UTC)
         if cooldown:
             retry_at = max(retry_at, cooldown)
+            self._relay_next[scope.product, scope.account_id] = retry_at
         changes = await self.health.record(
-            scope, latency=latency, failure=failure, retry=retry_at, pause=pause
+            scope,
+            latency=latency,
+            failure=failure,
+            retry=retry_at,
+            pause=pause,
+            relay=cooldown is not None,
         )
         if failure == "auth" and scope.account_id != "public":
             for sibling in {scope_of(query) for query in self.adapters}:
@@ -489,6 +548,8 @@ class Scheduler:
         latency: int,
         observed: datetime,
         cooldown: datetime | None,
+        *,
+        complete: bool,
     ) -> Refresh:
         expiry = min(
             (
@@ -503,13 +564,16 @@ class Scheduler:
         if cooldown:
             changes += (
                 (
-                    "UPDATE relay_sessions SET status='active',last_error_reason=NULL,"
-                    "last_error_at=NULL WHERE provider=? AND account_alias=?",
+                    "UPDATE relay_sessions SET status='active',probe_pending=0,"
+                    "last_error_reason=NULL,last_error_at=NULL "
+                    "WHERE provider=? AND account_alias=?",
                     (scope.product, scope.account_id),
                 ),
             )
         notification = event(
-            "snapshot", {"source": source, "version": version, "count": len(items)}, self.clock()
+            "snapshot",
+            {"source": source, "version": version, "count": len(items), "complete": complete},
+            self.clock(),
         )
         published = await self.db.save_snapshot(
             source,
@@ -518,5 +582,6 @@ class Scheduler:
             health_key=scope.key,
             extra=(*changes, notification),
             observed_at=observed,
+            complete=complete,
         )
-        return Refresh(source, "published" if published else "stale", version)
+        return Refresh(source, "published" if published else "stale", version, complete=complete)

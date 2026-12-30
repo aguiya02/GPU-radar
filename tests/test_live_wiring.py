@@ -836,6 +836,22 @@ async def test_compshare_rotation_and_account_isolation(tmp_path: Path) -> None:
             results = await runtime.refresh()
             assert any(row.source == source_a and row.status == "paused" for row in results)
             assert comp.call_count == calls
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+            ) as client:
+                path = "/api/v1/health/probe"
+                refused = await client.post(
+                    path, json={"source": source_a, "credentials_updated": False}
+                )
+                assert refused.status_code == 409 and comp.call_count == calls
+                recovered = await client.post(
+                    path, json={"source": source_a, "credentials_updated": True}
+                )
+                assert recovered.status_code == 200 and recovered.json()["status"] == "published"
+                assert comp.call_count > calls
+                assert (
+                    await runtime.board.health.get(runtime.board.sources[source_a])
+                ).status == "green"
 
 
 @pytest.mark.asyncio

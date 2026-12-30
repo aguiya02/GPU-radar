@@ -71,13 +71,14 @@ flowchart LR
    - 发送前实时复核匹配有效性、愿望单版本、快照版本与过期时间，过期命中自动作废不发。
 
 7. **零构建单页看板（`web/static/`）**
-   - 纯原生 HTML/CSS/JS + SSE 实时刷新，零 `innerHTML`、零外部请求，支持明暗双主题 GPU 合成丝滑切换（`startViewTransition`）。
-   - 提供可收放 4 列平台健康条、热门卡型市场脉搏、实时有货低价榜、行内硬件详情抽屉、2–4 报价并排深度对比坞、`⌘K` / `/` 快捷搜索、T2 接力管理抽屉、未完整估价隔离区、原生 `<details>/<summary>` 默认收起参考区、愿望单 CRUD、好价徽章及原生 SVG 阶梯趋势弹窗（`24h` / `3天` / `7天` / `30天`）。
+   - 纯原生 HTML/CSS/JS + SSE 实时刷新，零 `innerHTML`、零外部请求，首页返回 `Cache-Control: no-cache` 配合静态资源版本号防旧缓存，支持明暗双主题 GPU 合成丝滑切换（`startViewTransition`）。
+   - 实时有货低价榜采用 **4 列极简主行**（内置 8 家平台本地官方白底圆角图标、GPU 规格/显存、预计总价、价格趋势/直达核验），点击任意行即可展开完整单价、7 日定位、计费性价比、硬件配置、三维证据抽屉与「加入深度对比」开关。
+   - 同时提供可收放 4 列平台健康条、热门卡型市场脉搏、2–4 报价并排深度对比坞、`⌘K` / `/` 快捷搜索（支持已选高亮与再次点击取消筛选）、右下角轻量状态提示条、T2 接力管理抽屉、未完整估价隔离区、原生 `<details>/<summary>` 默认收起参考区、愿望单 CRUD、好价徽章及原生 SVG 阶梯趋势弹窗（`24h` / `3天` / `7天` / `30天`）。
 
 8. **T2 本地浏览器一键接力层（`core/relay.py`、`browser-relay/`）**
-   - 面向无个人免登录市场 API 的平台，采用零构建 Chrome MV3 自用扩展（最小权限白名单，仅本机回环 `127.0.0.1:8765` + 已登记平台域名）。
-   - 32 字节本地随机配对口令 + `hmac.compare_digest` 恒定时间校验 + `chrome-extension://` 精确 Origin 放行；凭据仅写入系统 `keyring`（SQLite 仅保存脱敏元数据）。
-   - 强制低频随机抖动（≥ 60s + 0~15s）、遇 `401`/`429`/验证码首次即红灯熔断停扫，并向桌面与微信并行推送 P1 去重续期提醒。
+   - 面向无个人免登录市场 API 的平台，采用零构建 Chrome MV3 自用扩展（最小权限白名单，仅本机回环 `127.0.0.1:8765` + AutoDL / 恒源云域名，当前单账户模式默认挂载 `relay-default`）。
+   - 写接口默认强制本机同源校验，仅 `POST /api/v1/auth/sync` 对符合 `chrome-extension://` 格式的来源放行例外，并强制校验 32 字节本地随机配对口令（`hmac.compare_digest`）；凭据仅写入系统 `keyring`（SQLite 仅保存脱敏元数据）。
+   - 按平台与账户串行合并热同步，严格遵守低频随机抖动（≥ 60s + 0~15s）与 `429` `Retry-After` 期限（冷却期内保存最新凭据并延后至到期仅探测一次）；遇 `401`/`429`/验证码首次即红灯熔断停扫并推送去重续期提醒；撤销时若系统钥匙串暂不可用，先立即停扫并持久标记 `revoke_pending`，待解锁后支持一键重试清理。
 
 ---
 
@@ -98,7 +99,7 @@ flowchart LR
 
 ---
 
-## 已接入平台（v0.2+ · 共 8 家）
+## 已接入平台（v1.0 · 共 8 家）
 
 | 平台 | 模块 | 访问方式 | 证据等级 | 鉴权要求 | 说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -181,10 +182,10 @@ uv run python -B -m gpu_radar.main --live
    - **实时有货低价榜**：满足 `S2+` 库存、`P2+` 实价、未过期且附加费完整，可直接横向比价；
    - **有货但估价不完整**：存在未知附加费，禁止置零参与最低价排名，也不亮「近 7 天好价」徽章；
    - **参考区**（默认折叠）：缺货、宣传起售价（`P0`）、过期或证据冲突条目隔离于此，支持点击标题栏展开核对。
-3. **查看近 7 天好价与 SVG 趋势**：点击任意条目的 **「价格趋势」**，可切换 `24h / 3天 / 7天 / 30天` 查看原生 SVG 阶梯实价曲线、时间加权基础均价、P20 门槛线、确认缺货带与缺测留白区。
+3. **展开完整数据、并排对比与原生 SVG 趋势**：点击实时榜任意行即可展开完整单价、7 日定位、每 GB 显存时价、计费步长、CPU/内存/磁盘/驱动与三维证据，并可在展开栏勾选 2–4 条报价做并排深度对比；点击 **「价格趋势」** 可切换 `24h / 3天 / 7天 / 30天` 查看原生 SVG 阶梯实价曲线、时间加权基础均价、P20 门槛线、确认缺货带与缺测留白区。
 4. **愿望单监控与红灯恢复**：
    - 在右侧表单填写目标卡型、卡数、预计时长及可选预算上限/最低显存；存在启用中的愿望单时，后台自动将轮询从 120s 加速至 30s；
-   - 若某平台因限流或异常变为**黄灯/红灯**，其余平台照常出榜不受影响；排除故障或更新凭据后，可在对应健康灯卡片触发单次人工探测恢复绿灯。
+   - 若某平台因限流或异常变为**黄灯/红灯**，其余平台照常出榜不受影响；T2 接力源可从健康卡片直达「T2 接力」抽屉按最新原因重新同步或重试清理凭据，其余源支持在健康卡片触发单次人工探测恢复绿灯。
 
 ---
 
@@ -214,7 +215,7 @@ uv run python -B -m gpu_radar.main --live
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
-| `GET` | `/` | 本地零构建看板页面 |
+| `GET` | `/` | 本地零构建看板页面（`Cache-Control: no-cache`） |
 | `GET` | `/api/v1/offers` | 返回 `live` / `unranked` / `reference` 三区报价与近 7 天好价摘要（支持 `runtime_minutes`、`gpu_model`、`gpu_count`、`max_cost`、`section` 筛选） |
 | `GET` | `/api/v1/history` | 返回归一化 `price_intervals` 与统计摘要（`source`、`config_hash`、`window_hours` 1–720） |
 | `GET` | `/api/v1/intents` | 获取愿望单列表 |
@@ -227,8 +228,8 @@ uv run python -B -m gpu_radar.main --live
 | `GET` | `/api/v1/events/stream` | SSE 实时事件流（`snapshot`、`health`、`intent_hit`、`alert`、`heartbeat`、`resync`） |
 | `GET` | `/api/v1/auth/status` | 返回本机钥匙串可用性与已登记 T2 平台脱敏接力状态（不含任何密文） |
 | `POST` | `/api/v1/auth/pairing-token` | 生成、读取或轮换本地 32 字节扩展配对口令（仅本机同源，`Cache-Control: no-store`） |
-| `POST` | `/api/v1/auth/sync` | 供 `browser-relay/` 扩展经 `X-Radar-Relay-Token` 同步 T2 只读会话并热探恢复（仅回环 + 精确扩展源） |
-| `DELETE` | `/api/v1/auth/sync/{provider}` | 撤销指定 T2 平台凭据、失效旧快照并退回灰灯（仅本机同源） |
+| `POST` | `/api/v1/auth/sync` | 供 `browser-relay/` 扩展经 `X-Radar-Relay-Token` 同步 T2 只读会话并按冷却/退避规则探测恢复（仅回环 + 扩展源例外） |
+| `DELETE` | `/api/v1/auth/sync/{provider}` | 按 `account_alias` 撤销指定 T2 平台凭据、失效旧快照并退回灰灯；密钥库锁库时标记 `revoke_pending` 支持重试清理（仅本机同源） |
 
 ---
 
@@ -250,7 +251,7 @@ uv run python -B -m gpu_radar.main --live
 │   ├── core/                   # models、money、pricing、evidence、health、history、scheduler、relay
 │   ├── db/                     # schema.sql 与 SQLite WAL 单写协程
 │   ├── notifier/               # base.py、持久化队列、Windows Toast 与消息模板通道
-│   └── web/                    # FastAPI / SSE 路由与零构建双主题静态看板
+│   └── web/                    # FastAPI / SSE 路由、零构建双主题静态看板与 8 家本地官方图标
 └── tests/                      # 离线单元、并发、API、8 平台装配、T2 接力与静态契约测试
 ```
 
@@ -270,7 +271,7 @@ uv run pyright
 uv run python -B -m pytest -v -W error
 ```
 
-当前基线：**49 files formatted · ruff 0 errors · pyright strict 0 errors · 367 passed**。
+当前基线：**51 files formatted · ruff 0 errors · pyright strict 0 errors · 381 passed**。
 
 ---
 

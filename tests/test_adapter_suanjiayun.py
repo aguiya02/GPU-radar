@@ -269,3 +269,47 @@ async def test_suanjiayun_adapter_blocks_bad_redirects_429_and_deep_json() -> No
         with pytest.raises(AdapterError) as exc_deep:
             await adapter.fetch_offers(default_suanjiayun_query())
         assert exc_deep.value.status_code == 200
+
+
+def test_suanjiayun_p1_08_strict_price_fallback_unit_and_conflict() -> None:
+    """P1-08: reject malformed amountPrice; require hourly unit on fallback; downgrade conflicts."""
+    # 1. Boolean/malformed amountPrice must raise AdapterError even if fallback price exists.
+    bad_bool = _sample_node()
+    bad_bool["amountPrice"] = True
+    bad_bool["price"] = {"value": "1.0", "unit": "小时"}
+    with pytest.raises(AdapterError):
+        parse_suanjiayun_nodes([bad_bool], version_type=0, fetched_at=NOW)
+
+    # 2. Missing amountPrice + fallback price WITHOUT unit -> downgraded to P0 reference.
+    no_unit = _sample_node()
+    del no_unit["amountPrice"]
+    no_unit["price"] = {"value": "1.0"}
+    ref_offers = parse_suanjiayun_nodes([no_unit], version_type=0, fetched_at=NOW)
+    assert len(ref_offers) == 1
+    assert ref_offers[0].price_level == PriceLevel.P0
+    assert ref_offers[0].raw_price is None
+    assert not evaluate_evidence(ref_offers[0], now=NOW).is_live
+
+    # 3. Missing amountPrice + fallback price with non-hourly unit -> downgraded to P0 reference.
+    day_unit = _sample_node()
+    del day_unit["amountPrice"]
+    day_unit["price"] = {"value": "20.0", "unit": "天"}
+    day_offers = parse_suanjiayun_nodes([day_unit], version_type=0, fetched_at=NOW)
+    assert len(day_offers) == 1 and day_offers[0].price_level == PriceLevel.P0
+    assert not evaluate_evidence(day_offers[0], now=NOW).is_live
+
+    # 4. Missing amountPrice + explicit hourly fallback -> valid P2 live offer.
+    valid_fb = _sample_node()
+    del valid_fb["amountPrice"]
+    valid_fb["price"] = {"value": "1.68", "unit": "小时"}
+    fb_offers = parse_suanjiayun_nodes([valid_fb], version_type=0, fetched_at=NOW)
+    assert fb_offers and fb_offers[0].price_level == PriceLevel.P2
+    assert fb_offers[0].raw_price == Decimal("1.68")
+    assert evaluate_evidence(fb_offers[0], now=NOW).is_live
+
+    # 5. Primary amountPrice conflicts with hourly fallback price -> downgraded to P0 reference.
+    conflict = _sample_node(amount_price=Decimal("1.88"))
+    conflict["price"] = {"value": "2.88", "unit": "小时"}
+    c_offers = parse_suanjiayun_nodes([conflict], version_type=0, fetched_at=NOW)
+    assert len(c_offers) == 1 and c_offers[0].price_level == PriceLevel.P0
+    assert not evaluate_evidence(c_offers[0], now=NOW).is_live
