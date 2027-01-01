@@ -259,6 +259,9 @@ class Intent(Contract):
     enabled: bool = True
 
 
+type Failure = Literal["auth", "rate_limit", "captcha", "schema", "partial", "transport"]
+
+
 class ProviderHealth(Contract):
     product: Label
     account_id: Label | None = None
@@ -273,3 +276,12 @@ class ProviderHealth(Contract):
     data_age_seconds: NonNegativeInt | None = None
     auth_status: Literal["unknown", "unconfigured", "public", "valid", "invalid"] = "unknown"
     status: Literal["gray", "red", "yellow", "green"] = "gray"
+    # Persist recovery policy in the existing JSON, separate from public health data.
+    last_failure: Failure | None = None
+    manual_only: bool = False
+    server_retry_at: AwareDatetime | None = None
+
+    def public_payload(self) -> dict[str, object]:
+        return self.model_dump(
+            mode="json", exclude={"last_failure", "manual_only", "server_retry_at"}
+        )

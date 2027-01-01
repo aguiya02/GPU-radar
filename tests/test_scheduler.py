@@ -117,15 +117,34 @@ async def test_retry_health_and_recovery(tmp_path: Path) -> None:
             second = await s.refresh(q)
             assert second.retry_at and second.retry_at >= probe.now + timedelta(seconds=4)
             probe.now = second.retry_at
-            await s.refresh(q)
+            third = await s.refresh(q)
             assert (await s.health.get(scope)).status == "red"
-            probe.now += timedelta(minutes=10)
-            assert (await s.refresh(q)).status == "paused"
+            assert third.retry_at and 60 <= (third.retry_at - probe.now).total_seconds() <= 65
+            for expected in (120, 240, 300, 300):
+                before = len(probe.calls)
+                probe.now = third.retry_at - timedelta(microseconds=1)
+                for priority in (Priority.SCAN, Priority.WISHLIST):
+                    assert (await s.refresh(q, priority)).status == "paused"
+                assert len(probe.calls) == before
+                probe.now = third.retry_at
+                third = await s.refresh(q, Priority.SCAN)
+                assert third.status == "unknown" and third.retry_at
+                assert (
+                    expected
+                    <= (third.retry_at - probe.now).total_seconds()
+                    <= min(300, expected + 5)
+                )
+                assert len(probe.calls) == before + 1
+                assert (await s.health.get(scope)).status == "red"
+                assert len(await db.read("SELECT 1 FROM events WHERE kind='alert'")) == 1
             probe.error = None
-            s.resume(q)
-            assert (await s.health.get(scope)).status == "red"
-            await s.refresh(q)
-            assert (await s.health.get(scope)).status == "green"
+            probe.now = third.retry_at
+            answers = await asyncio.gather(*(s.refresh(q, Priority.SCAN) for _ in range(4)))
+            assert len(set(answers)) == 1 and answers[0].status == "published"
+            assert len(probe.calls) == before + 2
+            recovered = await s.health.get(scope)
+            assert recovered.status == "green" and recovered.consecutive_failures == 0
+            assert (await db.snapshot(source_id(q)))[1]
             probe.now += timedelta(days=2)
             expired = await s.health.get(scope)
             assert expired.status == "yellow" and expired.data_age_seconds == 172800
@@ -140,6 +159,7 @@ async def test_retry_health_and_recovery(tmp_path: Path) -> None:
     [
         AdapterError(status_code=401),
         AdapterError(status_code=403),
+        AdapterError(captcha=True),
         AdapterError(status_code=200),
         ValueError("private"),
     ],
@@ -157,12 +177,25 @@ async def test_red_alert(tmp_path: Path, failure: Exception) -> None:
             assert state.auth_status == "invalid" or state.schema_error_count == 1
             rows = await db.read("SELECT payload FROM events WHERE kind='alert'")
             assert len(rows) == 1 and "private" not in rows[0][0]
+            await s.close()
+            probe.now += timedelta(hours=6)
+            probe.error = None
+            s = Scheduler(db, {MOCK_QUERY: probe}, clock=probe.clock)
+            await s.start()
+            assert (await s.refresh(MOCK_QUERY, Priority.SCAN, startup=True)).status == "paused"
+            assert (await s.refresh(MOCK_QUERY, Priority.MANUAL)).status == "paused"
+            assert (await s.refresh(MOCK_QUERY, Priority.SCAN)).status == "paused"
+            assert len(probe.calls) == 1
+            assert (await s.probe(MOCK_QUERY)).status == "published"
         finally:
             await s.close()
 
 
 @pytest.mark.asyncio
-async def test_account_auth_failure_isolated_and_persistent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure", [AdapterError(status_code=403), AdapterError(captcha=True)])
+async def test_account_auth_failure_isolated_and_persistent(
+    tmp_path: Path, failure: AdapterError
+) -> None:
     probe = Probe()
     a = replace(MOCK_QUERY, credential_scope="a")
     sibling = replace(a, endpoint="price")
@@ -172,10 +205,10 @@ async def test_account_auth_failure_isolated_and_persistent(tmp_path: Path) -> N
         await s.start()
         try:
             assert (await s.refresh(sibling)).status == "published"
-            probe.error = AdapterError(status_code=403)
+            probe.error = failure
             await s.refresh(a)
             probe.error = None
-            assert (await s.refresh(sibling)).status == "paused"
+            assert (await s.refresh(sibling, Priority.MANUAL)).status == "paused"
             assert not (await db.snapshot(source_id(sibling)))[1]
             assert (await s.refresh(b)).status == "published"
             assert (await s.health.get(scope_of(sibling))).auth_status == "invalid"
@@ -185,7 +218,7 @@ async def test_account_auth_failure_isolated_and_persistent(tmp_path: Path) -> N
         s = Scheduler(db, {sibling: probe}, clock=probe.clock)
         await s.start()
         try:
-            assert (await s.refresh(sibling)).status == "paused"
+            assert (await s.refresh(sibling, Priority.SCAN, startup=True)).status == "paused"
             s.resume(sibling)
             assert (await s.refresh(sibling)).status == "published"
         finally:
@@ -220,17 +253,98 @@ async def test_incomplete_and_stale_snapshots(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_extreme_retry_is_paused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("delay", [10**100, 30 * 86400 + 1])
+async def test_extreme_retry_is_paused(tmp_path: Path, delay: int) -> None:
     probe = Probe()
-    probe.error = AdapterError(status_code=429, retry_after_seconds=10**100)
+    probe.error = AdapterError(status_code=429, retry_after_seconds=delay)
     async with Writer(tmp_path / "db") as db:
         s = Scheduler(db, {MOCK_QUERY: probe}, clock=probe.clock)
         await s.start()
         try:
             result = await s.refresh(MOCK_QUERY)
-            assert result.retry_at and result.retry_at.year == 9999
+            assert result.retry_at and result.retry_at > probe.now + timedelta(days=30)
+            if delay == 10**100:
+                assert result.retry_at == datetime.max.replace(tzinfo=UTC)
             assert (await s.refresh(MOCK_QUERY)).status == "paused"
             assert await db.read("SELECT 1 FROM events WHERE kind='alert'")
+            await s.close()
+            probe.now += timedelta(days=32)
+            probe.error = None
+            s = Scheduler(db, {MOCK_QUERY: probe}, clock=probe.clock)
+            await s.start()
+            assert (await s.refresh(MOCK_QUERY, Priority.SCAN, startup=True)).status == "paused"
+            assert (await s.refresh(MOCK_QUERY, Priority.MANUAL)).status == "paused"
+            assert len(probe.calls) == 1
+            if delay != 10**100:
+                assert (await s.probe(MOCK_QUERY)).status == "published"
+        finally:
+            await s.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [10, 720])
+async def test_partial_outage_and_rate_limit_deadlines(tmp_path: Path, delay: int) -> None:
+    probe = Probe()
+    probe.partial = True
+    q = MOCK_QUERY
+    async with Writer(tmp_path / "db") as db:
+        s = Scheduler(db, {q: probe}, clock=probe.clock)
+        await s.start()
+        try:
+            for _ in range(3):
+                failure = await s.refresh(q, Priority.SCAN)
+                assert failure.retry_at
+                probe.now = failure.retry_at
+            assert (await s.health.get(scope_of(q))).last_failure == "partial"
+            probe.partial = False
+            probe.error = AdapterError(status_code=429, retry_after_seconds=delay)
+            limited = await s.refresh(q, Priority.SCAN)
+            assert limited.retry_at and limited.retry_at >= probe.now + timedelta(seconds=delay)
+            assert len(await db.read("SELECT 1 FROM events WHERE kind='alert'")) == 2
+            before = len(probe.calls)
+            await s.close()
+            probe.error = None
+            probe.now += timedelta(seconds=delay - 1)
+            s = Scheduler(db, {q: probe}, clock=probe.clock)
+            await s.start()
+            assert (await s.refresh(q, Priority.SCAN, startup=True)).status == "paused"
+            assert (await s.refresh(q, Priority.MANUAL)).status == "paused"
+            assert len(probe.calls) == before
+            probe.now += timedelta(seconds=1)
+            if delay == 10:
+                assert (await s.refresh(q, Priority.SCAN)).status == "paused"
+            assert (await s.refresh(q, Priority.MANUAL)).status == "published"
+            assert len(probe.calls) == before + 1
+        finally:
+            await s.close()
+
+
+@pytest.mark.asyncio
+async def test_soft_red_replaces_historical_schema_error_after_success(tmp_path: Path) -> None:
+    probe = Probe()
+    q = MOCK_QUERY
+    async with Writer(tmp_path / "db") as db:
+        s = Scheduler(db, {q: probe}, clock=probe.clock)
+        await s.start()
+        try:
+            probe.error = AdapterError(status_code=200)
+            await s.refresh(q)
+            probe.now += timedelta(hours=1)
+            probe.error = None
+            assert (await s.probe(q)).status == "published"
+            probe.error = TimeoutError()
+            for _ in range(3):
+                probe.now += timedelta(seconds=10)
+                await s.refresh(q, Priority.SCAN)
+            state = await s.health.get(scope_of(q))
+            assert state.status == "red" and state.schema_error_count == 1
+            assert state.last_failure == "transport"
+            before = len(probe.calls)
+            probe.error = None
+            results = await asyncio.gather(
+                s.refresh(q, Priority.WISHLIST), s.refresh(q, Priority.MANUAL)
+            )
+            assert all(r.status == "published" for r in results) and len(probe.calls) == before + 1
         finally:
             await s.close()
 

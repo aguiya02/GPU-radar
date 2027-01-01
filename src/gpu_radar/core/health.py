@@ -5,13 +5,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
 
+from gpu_radar.core.models import Failure as Failure
 from gpu_radar.core.models import ProviderHealth
 from gpu_radar.db.writer import Statement, Writer, event, invalidate_history, stamp
 
 type Clock = Callable[[], datetime]
-type Failure = Literal["auth", "rate_limit", "captcha", "schema", "partial", "transport"]
+TRANSIENT_FAILURES = frozenset({"transport", "partial", "rate_limit"})
+MAX_SERVER_DELAY = timedelta(days=30)
 
 
 def utcnow() -> datetime:
@@ -42,6 +43,37 @@ class HealthMonitor:
     def __init__(self, db: Writer, clock: Clock = utcnow) -> None:
         self.db = db
         self.clock = clock
+
+    async def can_retry_red(
+        self, scope: HealthKey, state: ProviderHealth, retry: datetime | None, *, early: bool
+    ) -> bool:
+        """Decide only for non-relay red sources. Explicit probes have a separate gate."""
+        now = self.clock()
+        if (
+            state.auth_status == "invalid"
+            or state.manual_only
+            or retry == datetime.max.replace(tzinfo=UTC)
+        ):
+            return False
+        if state.server_retry_at and state.server_retry_at > now:
+            return False
+        if state.last_failure is None:
+            # Legacy rows lack a reason and a separate server deadline. Check the
+            # original delay, even if a long pause has since expired.
+            if state.schema_error_count:
+                return False
+            if retry:
+                rows = await self.db.read(
+                    "SELECT MAX(observed) FROM health_samples WHERE health_key=?", scope.key
+                )
+                observed = datetime.fromisoformat(rows[0][0]) if rows[0][0] else now
+                if retry - observed > MAX_SERVER_DELAY:
+                    return False
+                if state.rate_limit_count and retry > now:
+                    return False
+        elif state.last_failure not in TRANSIENT_FAILURES or state.consecutive_failures < 3:
+            return False
+        return early or retry is None or retry <= now
 
     async def _metrics(
         self, key: str, at: datetime, sample: tuple[bool, int] | None = None
@@ -87,9 +119,13 @@ class HealthMonitor:
                 (
                     "UPDATE provider_health SET payload=? WHERE health_key=? AND payload=? "
                     "RETURNING health_key",
-                    (current.model_dump_json(), scope.key, state.model_dump_json()),
+                    (
+                        current.model_dump_json(),
+                        scope.key,
+                        state.model_dump_json(exclude_unset=True),
+                    ),
                 ),
-                event("health", current.model_dump(mode="json"), now),
+                event("health", current.public_payload(), now),
                 guarded=True,
             )
         return current
@@ -106,7 +142,7 @@ class HealthMonitor:
             ),
             ("UPDATE snapshots SET valid=0 WHERE health_key=?", (scope.key,)),
             *invalidate_history(scope.key, now),
-            event("health", state.model_dump(mode="json"), now),
+            event("health", state.public_payload(), now),
         )
 
     async def reset_unconfigured(self, scope: HealthKey) -> None:
@@ -116,7 +152,9 @@ class HealthMonitor:
         """Pause a sibling endpoint without inventing a failed request for it."""
         saved = await self.db.health(scope.key)
         state = saved[0] if saved else scope.initial()
-        state = state.model_copy(update={"status": "red", "auth_status": "invalid"})
+        state = state.model_copy(
+            update={"status": "red", "auth_status": "invalid", "last_failure": "auth"}
+        )
         return (
             (
                 "INSERT INTO provider_health VALUES(?,?,NULL,NULL) ON CONFLICT(health_key) "
@@ -124,7 +162,7 @@ class HealthMonitor:
                 (scope.key, state.model_dump_json()),
             ),
             ("UPDATE snapshots SET valid=0 WHERE health_key=?", (scope.key,)),
-            event("health", state.model_dump(mode="json"), self.clock()),
+            event("health", state.public_payload(), self.clock()),
         )
 
     async def record(
@@ -135,6 +173,7 @@ class HealthMonitor:
         failure: Failure | None = None,
         expiry: datetime | None = None,
         retry: datetime | None = None,
+        server_retry_at: datetime | None = None,
         pause: bool = False,
         invalidate_auth: bool = False,
         relay: bool = False,
@@ -167,6 +206,9 @@ class HealthMonitor:
             last_success_at=now if success else old.last_success_at,
             rate_limit_count=old.rate_limit_count + int(failure == "rate_limit"),
             schema_error_count=old.schema_error_count + int(failure == "schema"),
+            last_failure=failure,
+            manual_only=not success and (pause or failure == "schema" or old.manual_only),
+            server_retry_at=server_retry_at,
         )
         actions: list[Statement] = [
             (
@@ -187,7 +229,7 @@ class HealthMonitor:
                     stamp(retry) if retry else None,
                 ),
             ),
-            event("health", state.model_dump(mode="json"), now),
+            event("health", state.public_payload(), now),
         ]
         if relay and failure:
             # A red schema/transport failure pauses a source without starting
@@ -200,7 +242,7 @@ class HealthMonitor:
                     (failure, stamp(now), status, scope.product, scope.account_id),
                 )
             )
-        if status == "red":
+        if status == "red" and (old.status != "red" or old.last_failure != failure):
             actions.append(
                 event(
                     "alert",

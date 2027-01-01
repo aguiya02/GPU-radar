@@ -13,12 +13,21 @@ from itertools import count
 from time import monotonic_ns
 
 from gpu_radar.adapters.base import AdapterError, OfferPage, OfferQuery, ReadOnlyAdapter
-from gpu_radar.core.health import Clock, Failure, HealthKey, HealthMonitor, utcnow
+from gpu_radar.core.health import (
+    MAX_SERVER_DELAY,
+    TRANSIENT_FAILURES,
+    Clock,
+    Failure,
+    HealthKey,
+    HealthMonitor,
+    utcnow,
+)
 from gpu_radar.core.history import representative_offers
 from gpu_radar.core.models import GPUOffer
 from gpu_radar.db.writer import Statement, Writer, event, invalidate_history
 
 MAX_OFFERS_PER_SOURCE = 2048
+MAX_RECOVERY_SECONDS = 300
 _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
@@ -96,6 +105,7 @@ class _Flight:
     future: asyncio.Future[Refresh]
     order: int
     running: bool = False
+    early_recovery: bool = False
     relay_read: asyncio.Task[OfferPage] | None = None
 
 
@@ -224,7 +234,9 @@ class Scheduler:
         self._probes.add(q)
         return await self.refresh(q, Priority.RECHECK)
 
-    async def refresh(self, query: OfferQuery, priority: Priority = Priority.MANUAL) -> Refresh:
+    async def refresh(
+        self, query: OfferQuery, priority: Priority = Priority.SCAN, *, startup: bool = False
+    ) -> Refresh:
         if not self._workers:
             raise RuntimeError("Scheduler not running")
         q = canonical(query)
@@ -241,6 +253,9 @@ class Scheduler:
         elif not flight.running and priority < flight.priority:
             flight.priority = priority
             flight.order = next(self._serial)
+        # A manual request can join a higher-priority wishlist flight. Preserve
+        # its recovery intent independently of queue order, for this flight only.
+        flight.early_recovery |= startup or priority == Priority.MANUAL
         self._ready.set()
         return await asyncio.shield(flight.future)
 
@@ -318,7 +333,12 @@ class Scheduler:
             if persisted and (not retry or persisted > retry):
                 retry = persisted
             if state.status == "red" and not probe:
-                return Refresh(source, "paused", retry_at=retry)
+                if policy or not await self.health.can_retry_red(
+                    scope, state, retry, early=self._flights[q].early_recovery
+                ):
+                    return Refresh(source, "paused", retry_at=retry)
+                # Only the locally generated part of a soft-red backoff can be skipped.
+                retry = None
         if retry and retry > self.clock():
             return Refresh(source, "cooldown" if policy else "backoff", retry_at=retry)
         version = next(self._versions)
@@ -504,11 +524,19 @@ class Scheduler:
         latency: int,
         cooldown: datetime | None,
     ) -> Refresh:
+        now = self.clock().astimezone(UTC)
+        server_retry_at = _retry_deadline(now, delay) if delay is not None and delay >= 0 else None
         if delay is None or delay < 0:
             delay = (1 << min(failures + 1, 8)) + secrets.randbelow(3)
-        now = self.clock().astimezone(UTC)
+        if cooldown is None and failure in TRANSIENT_FAILURES and failures >= 2:
+            # Space red probes 60, 120, 240, then 300 seconds apart. Never
+            # shorten an explicit server delay, including on a partial page.
+            local = min(MAX_RECOVERY_SECONDS, (60 << min(failures - 2, 3)) + secrets.randbelow(6))
+            delay = max(delay, local)
         retry_at = _retry_deadline(now, delay)
-        pause = delay > 86400 * 30 or retry_at == datetime.max.replace(tzinfo=UTC)
+        pause = delay > MAX_SERVER_DELAY.total_seconds() or retry_at == datetime.max.replace(
+            tzinfo=UTC
+        )
         if cooldown:
             retry_at = max(retry_at, cooldown)
             self._relay_next[scope.product, scope.account_id] = retry_at
@@ -517,10 +545,11 @@ class Scheduler:
             latency=latency,
             failure=failure,
             retry=retry_at,
+            server_retry_at=server_retry_at,
             pause=pause,
             relay=cooldown is not None,
         )
-        if failure == "auth" and scope.account_id != "public":
+        if failure in ("auth", "captcha") and scope.account_id != "public":
             for sibling in {scope_of(query) for query in self.adapters}:
                 if (
                     sibling != scope

@@ -781,3 +781,14 @@ async def test_latest_relay_failure_and_health_agree(tmp_path: Path) -> None:
             platform.now += timedelta(minutes=1)
             assert (await runtime.scheduler.refresh(QUERY)).status == "unknown"
             await check(color, "transport")
+        calls = platform.calls
+        platform.failure = None
+        platform.now += timedelta(hours=2)
+        assert (await client.post(API + "refresh")).json()["results"][0]["status"] == "paused"
+        assert platform.calls == calls
+    async with session(app) as client:
+        assert platform.calls == calls
+        assert (await client.post(API + "refresh")).json()["results"][0]["status"] == "paused"
+        assert platform.calls == calls
+        assert (await sync_now(client)).json()["probe_status"] == "published"
+        assert platform.calls == calls + 1

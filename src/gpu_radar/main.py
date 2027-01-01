@@ -529,10 +529,12 @@ class Runtime:
         async with self.board.lock:
             await self.check_intents()
 
-    async def refresh(self, priority: Priority = Priority.MANUAL) -> list[Refresh]:
+    async def refresh(
+        self, priority: Priority = Priority.MANUAL, *, startup: bool = False
+    ) -> list[Refresh]:
         async def fetch(query: OfferQuery) -> Refresh:
             try:
-                return await self.scheduler.refresh(query, priority)
+                return await self.scheduler.refresh(query, priority, startup=startup)
             except Exception:
                 source = source_id(query)
                 scope = scope_of(query)
@@ -785,7 +787,7 @@ def _build_app(
             await runtime.relay.restore()
             await scheduler.start()
             try:
-                await runtime.refresh(Priority.SCAN)
+                await runtime.refresh(Priority.SCAN, startup=True)
                 if runtime.queue:
                     await runtime.queue.start()
                 async with asyncio.TaskGroup() as tasks:

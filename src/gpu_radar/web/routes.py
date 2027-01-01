@@ -560,7 +560,7 @@ def install_routes(app: FastAPI) -> None:
             state = await board.health.get(scope)
             saved = await board.db.health(scope.key)
             retry = saved[2] if saved else None
-            item: Json = {**state.model_dump(mode="json"), "source": source, "retry_at": retry}
+            item: Json = {**state.public_payload(), "source": source, "retry_at": retry}
             if scope.product in RELAY_PROVIDERS:
                 session = sessions.get((scope.product, scope.account_id))
                 item.update(

@@ -62,7 +62,7 @@ from gpu_radar.adapters.xiangongyun import (
 from gpu_radar.config import Settings
 from gpu_radar.core.models import validate_deep_link
 from gpu_radar.core.relay import DEFAULT_ALIAS, MemorySecretStore, RelayManager
-from gpu_radar.core.scheduler import source_id
+from gpu_radar.core.scheduler import Priority, source_id
 from gpu_radar.main import Runtime, create_app, create_live_app, main
 from gpu_radar.notifier.desktop import DesktopToastChannel
 from gpu_radar.notifier.wechat_sandbox import (
@@ -852,6 +852,103 @@ async def test_compshare_rotation_and_account_isolation(tmp_path: Path) -> None:
                 assert (
                     await runtime.board.health.get(runtime.board.sources[source_a])
                 ).status == "green"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_live_six_sources_recover_without_reopening_relay(
+    tmp_path: Path, restart: bool, legacy: bool
+) -> None:
+    now = NOW
+    settings = Settings(
+        data_dir=tmp_path,
+        credentials={
+            key: SecretStr("offline") for key in ("COMPSHARE_PUBLIC_KEY", "COMPSHARE_PRIVATE_KEY")
+        },
+    )
+    store = MemorySecretStore()
+    app = create_live_app(settings, clock=lambda: now, relay_store=store)
+    base = "http://127.0.0.1:8765/api/v1/"
+    t1 = PUBLIC_PRODUCTS | {"compshare_gpu"}
+
+    async def check_recovery(client: httpx.AsyncClient) -> None:
+        states = {p["product"]: p for p in (await client.get("health")).json()["providers"]}
+        for name in t1:
+            assert states[name]["status"] == "green"
+            assert states[name]["consecutive_failures"] == 0 and states[name]["retry_at"] is None
+            assert not {"last_failure", "manual_only", "server_retry_at"}.intersection(states[name])
+        assert len((await client.get("offers")).json()["live"]) == 6
+        assert states[GPUSHARE_PROVIDER]["status"] == "red"
+        assert states[GPUSHARE_PROVIDER]["auth_status"] == "invalid"
+        relay = (await client.get("auth/status")).json()["providers"]
+        assert (
+            next(p for p in relay if p["provider"] == GPUSHARE_PROVIDER)["status"] == "circuit_open"
+        )
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        relay_market = router.get(GPUSHARE_MACHINE_LIST_URL).respond(401)
+        offline = router.route(url__regex=r"^https://").mock(side_effect=httpx.ConnectError)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client,
+        ):
+            runtime: Runtime = app.state.runtime
+            token = (await client.post("auth/pairing-token")).json()["token"]
+            sync = await client.post(
+                "auth/sync",
+                headers={"X-Radar-Relay-Token": token},
+                json={
+                    "provider": GPUSHARE_PROVIDER,
+                    "source_origin": "https://gpushare.com",
+                    "cookies": [
+                        {"name": "gpu_share_token", "domain": ".gpushare.com", "value": "offline"}
+                    ],
+                },
+            )
+            assert sync.json()["status"] == "circuit_open" and relay_market.call_count == 1
+            # Startup counted as the first failure. Age the relay beyond its own cooldown.
+            for seconds in (80, 10):
+                now += timedelta(seconds=seconds)
+                await runtime.refresh(Priority.SCAN)
+            states = {p["product"]: p for p in (await client.get("health")).json()["providers"]}
+            for name in t1:
+                assert states[name]["status"] == "red" and states[name]["consecutive_failures"] == 3
+                assert datetime.fromisoformat(states[name]["retry_at"]) > now
+                assert states[name]["schema_error_count"] == states[name]["rate_limit_count"] == 0
+            if legacy:
+                await runtime.db.transaction(
+                    (
+                        "UPDATE provider_health SET payload=json_remove(payload,"
+                        "'$.last_failure','$.manual_only','$.server_retry_at')",
+                        (),
+                    )
+                )
+            before = offline.call_count
+            assert [r.status for r in await runtime.refresh(Priority.SCAN)].count("paused") == 7
+            assert offline.call_count == before and relay_market.call_count == 1
+            router.clear()
+            router.get(MATPOOL_MARKET_URL).respond(200, text=MARKET)
+            router.get(GPUHOME_DATACENTERS_URL).respond(200, json=DATACENTERS)
+            router.get(GPUHOME_PRODUCTS_URL).respond(200, json=products("A30", 150))
+            mock_public_posts(router, "A30", "A30")
+            mock_suanjiayun(router, "A30")
+            router.post(COMPSHARE_API_URL).mock(side_effect=dispatch_compshare)
+            forbidden = router.get(GPUSHARE_MACHINE_LIST_URL).respond(200, json=gpushare_payload())
+            if not restart:
+                results = (await client.post("refresh")).json()["results"]
+                assert [r["status"] for r in results].count("published") == 6
+                await check_recovery(client)
+        if restart:
+            reopened = create_live_app(settings, clock=lambda: now, relay_store=store)
+            async with (
+                reopened.router.lifespan_context(reopened),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=reopened), base_url=base
+                ) as client,
+            ):
+                await check_recovery(client)
+        assert not forbidden.called
 
 
 @pytest.mark.asyncio
